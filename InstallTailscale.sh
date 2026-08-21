@@ -29,6 +29,14 @@ STATE_DIR="/var/lib/tailscale"
 STATE_FILE="${STATE_DIR}/tailscaled.state"
 INIT_SCRIPT="/etc/init.d/tailscale"
 
+# Rough floor for a "plausible" system clock. WAGO PFC targets can boot with
+# an unset RTC (dead backup battery, never NTP-synced) at an arbitrary early
+# date, which makes TLS certificate validation fail with a confusing curl
+# error rather than an obvious clock error. Bump this forward occasionally
+# so it doesn't itself become stale.
+MIN_PLAUSIBLE_DATE="2026-07-07"
+NTP_SERVERS=(pool.ntp.org time.google.com time.cloudflare.com)
+
 echo "" > "$LOGFILE"
 
 # Color variables
@@ -57,6 +65,69 @@ function requireRoot () {
 # Function to check if the system uses systemd
 function uses_systemd () {
   [[ $(ps --no-headers -o comm 1 2>/dev/null) == "systemd" ]]
+}
+
+# True if the system clock is earlier than MIN_PLAUSIBLE_DATE. If "date -d"
+# isn't supported on this target, the check is skipped (returns false)
+# rather than risking a false positive on an unfamiliar date implementation.
+function clockLooksImplausible () {
+  local min_epoch now_epoch
+  min_epoch=$(date -d "$MIN_PLAUSIBLE_DATE" +%s 2>/dev/null) || return 1
+  now_epoch=$(date +%s)
+  [[ "$now_epoch" -lt "$min_epoch" ]]
+}
+
+# Tries each configured NTP server in turn until one succeeds in setting the
+# clock. Each attempt is capped at 10s so an unreachable server (blocked UDP
+# 123 on an industrial network, for example) doesn't hang the install.
+function trySyncClockViaNtp () {
+  if ! command -v ntpclient >/dev/null 2>&1; then
+    return 1
+  fi
+
+  local server run_ntpclient
+  if command -v timeout >/dev/null 2>&1; then
+    run_ntpclient() { timeout 10 ntpclient -s -c 1 -h "$1" >/dev/null 2>&1; }
+  else
+    run_ntpclient() { ntpclient -s -c 1 -h "$1" >/dev/null 2>&1; }
+  fi
+
+  for server in "${NTP_SERVERS[@]}"; do
+    prettyBox CURRENT "Trying to sync clock via ntpclient against ${server}..."
+    if run_ntpclient "$server"; then
+      # Best-effort: persist to the RTC so the fix survives a reboot even
+      # without a running NTP daemon. Failure here is not fatal.
+      command -v hwclock >/dev/null 2>&1 && hwclock -w >/dev/null 2>&1
+      return 0
+    fi
+  done
+  return 1
+}
+
+# Fails fast with a clear message if the clock is unreliable, rather than
+# letting the real cause surface later as an opaque curl SSL error.
+function checkSystemClock () {
+  if ! clockLooksImplausible; then
+    return 0
+  fi
+
+  prettyBox CURRENT "System clock looks wrong (currently: $(date)). This will break TLS certificate validation."
+
+  if trySyncClockViaNtp; then
+    if clockLooksImplausible; then
+      prettyBox FAILED "NTP sync ran but clock still looks wrong (now: $(date))."
+    else
+      prettyBox COMPLETE "Clock synced via NTP: $(date)"
+      return 0
+    fi
+  else
+    prettyBox FAILED "ntpclient not available or all NTP servers unreachable."
+  fi
+
+  prettyBox FAILED "Cannot continue with an unreliable system clock (currently: $(date))."
+  echo "Set it manually, e.g.: date -s \"YYYY-MM-DD HH:MM:SS\"" >&2
+  echo "Then re-run this script." >&2
+  return 1
 }
 
 function getInstalledVersion () {
@@ -720,6 +791,12 @@ function Install_From_Tailscale_Script () {
 
 requireRoot
 
+checkSystemClock 2>&1 | tee -a "$LOGFILE"
+clock_status=${PIPESTATUS[0]}
+if [[ "$clock_status" -ne 0 ]]; then
+  exit "$clock_status"
+fi
+
 prettyBox CURRENT "Detecting platform..."
 detectplatform
 
@@ -734,21 +811,33 @@ showInstallSummary 2>&1 | tee -a "$LOGFILE"
 case "$OS_type" in
   arm)
     installStaticBinaries "arm" 2>&1 | tee -a "$LOGFILE"
+    install_status=${PIPESTATUS[0]}
     ;;
   arm64)
     installStaticBinaries "arm64" 2>&1 | tee -a "$LOGFILE"
+    install_status=${PIPESTATUS[0]}
     ;;
   386)
     installStaticBinaries "386" 2>&1 | tee -a "$LOGFILE"
+    install_status=${PIPESTATUS[0]}
     ;;
   amd64)
     Install_From_Tailscale_Script 2>&1 | tee -a "$LOGFILE"
+    install_status=${PIPESTATUS[0]}
     ;;
   *)
     prettyBox FAILED "CPU architecture ${OS_type} not supported"
     exit 2
     ;;
 esac
+
+# installStaticBinaries / Install_From_Tailscale_Script run on the left side
+# of a pipe above, so a plain "exit" inside them only ends that subshell -
+# without this check the script would fall through to the prompts below
+# even after a failed install.
+if [[ "${install_status:-0}" -ne 0 ]]; then
+  exit "$install_status"
+fi
 
 if command -v "${APP_MAIN_NAME}" >/dev/null; then
   prettyBox CURRENT "Login and connect to tailscale? (y/N)"
