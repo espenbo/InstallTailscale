@@ -7,7 +7,9 @@ This script detects the platform/architecture/distro, installs Tailscale via the
     Version-aware updates: Compares the currently installed version against the latest available version and only updates when needed; skips cleanly if already up to date.
     Two install paths: amd64 uses Tailscale's official per-distro install script (apt/yum/zypper/...), scraped live from the stable package page. arm, arm64 and 386 download Tailscale's static binaries and install them to /usr/sbin/tailscale and /usr/bin/tailscaled, with an init.d service for systems without systemd (e.g. embedded/WAGO PLC targets).
     Safe atomic upgrades: existing binaries are never deleted before the new ones are downloaded, extracted, and verified to actually run. Old binaries are backed up before being replaced, and restored automatically if anything fails partway through.
-    Low-space fallback: on filesystems too small to stage the old and new binary side by side (common on small embedded root filesystems), the script falls back to removing the old binary first (after backing it up elsewhere) - this only needs headroom for the size difference between versions rather than the full binary size.
+    Space check before anything changes: the script checks that the root filesystem can hold the new binaries next to the old ones before touching anything, and aborts with "Nothing has been changed" if not. Deleting the old binary is never counted as freeing space, because a running tailscaled keeps its deleted binary allocated until it exits. (An earlier "reduced-safety mode" relied on that and could leave a WAGO PFC with no working binaries on a full root filesystem.)
+    Install to /home on small root filesystems: with --install-to-home [DIR] (default /home/tailscale-bin) the binaries are placed in DIR and /usr/sbin/tailscale and /usr/bin/tailscaled become symlinks to them. The script checks that DIR is not mounted noexec before switching. Later runs detect the symlinks and keep updating DIR without the flag. DIR must be mounted before tailscaled starts at boot.
+    Backups are kept on failure: the previous binaries are backed up (from /proc/<pid>/exe if the file on disk is broken) and the backup and the downloaded binaries are only deleted after a successful install. On failure their paths are printed together with recovery hints.
     BusyBox-compatible: avoids GNU-only flags (e.g. uses wc -c instead of stat -c%s, plain sed/awk instead of grep -P) since several embedded BusyBox builds ship reduced tool variants.
     Systemd and init.d support: checks if the system uses systemd and uses systemctl or a generated /etc/init.d/tailscale script (with PID-file repair and pidof fallback) accordingly.
     Decoupled restart: offers to restart tailscaled after install, including an optional detached restart so it survives the SSH-over-Tailscale session it may itself interrupt.
@@ -28,6 +30,11 @@ To run the script, navigate to the directory containing the script and run:
 bash
 
 sudo ./InstallTailscale.sh
+
+If the root filesystem is too small (typical on WAGO PFC, where / is ~274MB and /home has >1GB free):
+
+sudo ./InstallTailscale.sh --install-to-home            # installs to /home/tailscale-bin
+sudo ./InstallTailscale.sh --install-to-home /home/ts   # or a directory of your choice
 
 Script Functions
 requireRoot

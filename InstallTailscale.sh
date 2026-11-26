@@ -21,13 +21,21 @@ VERSION_ID="__"
 VERSION_CODENAME="__"
 # Needs room for: the downloaded tarball (~35MB) + the extracted binaries
 # (~65MB) + a backup copy of each currently-installed binary (~65MB), all on
-# the same extraction filesystem. 200MB gives comfortable headroom.
+# the same extraction filesystem (backups go in a sibling directory there).
+# 200MB gives comfortable headroom.
 MIN_REQUIRED_SPACE_MB=200
 EXTRACTION_DIR=""
 DATA=""
 STATE_DIR="/var/lib/tailscale"
 STATE_FILE="${STATE_DIR}/tailscaled.state"
 INIT_SCRIPT="/etc/init.d/tailscale"
+TS_CLI="/usr/sbin/${APP_MAIN_NAME}"
+TS_DAEMON="/usr/bin/${APP_MAIN_NAME_DEMON}"
+# "inplace": install to /usr/sbin and /usr/bin (default).
+# "home":    install to HOME_INSTALL_DIR and symlink from /usr/sbin, /usr/bin
+#            (--install-to-home), for root filesystems that are too small.
+INSTALL_MODE="inplace"
+HOME_INSTALL_DIR="/home/tailscale-bin"
 
 # Rough floor for a "plausible" system clock. WAGO PFC targets can boot with
 # an unset RTC (dead backup battery, never NTP-synced) at an arbitrary early
@@ -261,7 +269,7 @@ function prepare_extraction_target () {
 
 # Downloads and extracts the static tarball, validates that both binaries
 # execute, and echoes the path to the extracted directory on success.
-# Existing installed binaries are left untouched until installBinariesAtomic
+# Existing installed binaries are left untouched until installBinaries
 # is called - a failure here never affects a running installation.
 function downloadAndStageBinaries () {
   local full_url="$1"
@@ -315,131 +323,283 @@ function fileSizeBytes () {
   wc -c < "$1" 2>/dev/null | tr -d '[:space:]'
 }
 
-# Decides how to install a single binary given free space on its destination
-# filesystem. Prefers the fully atomic method (stage a full new copy
-# alongside the old one, then rename into place - old and new coexist on
-# disk right up to the atomic swap). Falls back to a reduced-safety method
-# on filesystems too small for that: remove the old binary (already backed
-# up elsewhere) first, then copy the new one directly - this only needs
-# headroom for the size difference between old and new, not the full binary,
-# which matters on tiny embedded root filesystems. Echoes "safe" or
-# "lowspace" and returns 0, or prints a FAILED message and returns 1 if
-# neither fits.
-function chooseInstallMethod () {
-  local dest_bin="$1"
-  local new_size="$2"
-  local target_dir avail_kb needed_safe_kb old_size delta needed_lowspace_kb
+# --- Install planning ------------------------------------------------------
+#
+# History: an earlier version had a "reduced-safety mode" for full root
+# filesystems that deleted the old binary first and assumed that freed its
+# space. It does not when tailscaled is running: the process keeps its
+# deleted binary allocated until it exits. On a 100% full WAGO root fs this
+# left both binaries truncated, and the failure path then deleted the backups
+# too. The rules now are:
+#   * every space check happens BEFORE anything is touched, and a deleted
+#     binary is never counted as freed space;
+#   * binaries are only ever replaced by an atomic rename;
+#   * backups are kept on failure and their location is printed;
+#   * if the root fs is too small, abort, or (with --install-to-home) put the
+#     binaries on a roomier filesystem and symlink them from /usr.
 
-  target_dir="$(dirname "$dest_bin")"
-  avail_kb=$(df -kP "$target_dir" | awk 'NR==2{print $4}')
-  [[ -z "$avail_kb" ]] && avail_kb=0
-
-  # 10% margin for filesystem block overhead, rounded up.
-  needed_safe_kb=$(( (new_size * 11 / 10 / 1024) + 1 ))
-  if (( avail_kb >= needed_safe_kb )); then
-    echo "safe"
-    return 0
-  fi
-
-  old_size=0
-  [[ -f "$dest_bin" ]] && old_size=$(fileSizeBytes "$dest_bin")
-  [[ -z "$old_size" ]] && old_size=0
-
-  if (( old_size > 0 )); then
-    delta=$(( new_size - old_size ))
-    (( delta < 0 )) && delta=0
-    needed_lowspace_kb=$(( (delta * 11 / 10 / 1024) + 1 ))
-    if (( avail_kb >= needed_lowspace_kb )); then
-      echo "lowspace"
-      return 0
-    fi
-  fi
-
-  prettyBox FAILED "Not enough free space on the filesystem holding ${target_dir} (have ${avail_kb}KB, need ~${needed_safe_kb}KB, or ~${needed_lowspace_kb:-$needed_safe_kb}KB in reduced-safety mode)"
-  return 1
+# Prints the mount point of the filesystem holding path $1.
+function mountPointOf () {
+  df -kP "$1" 2>/dev/null | awk 'NR==2{print $NF}'
 }
 
-# Installs one binary at $2 from source $1, backing it up to $3 first.
-# Picks the safest method that fits in available disk space; see
-# chooseInstallMethod for what each method does.
-function installOneBinary () {
-  local extracted_bin="$1"
-  local dest_bin="$2"
-  local backup_bak="$3"
-  local new_size method
+# Prints free space in KB on the filesystem holding path $1 (0 if unknown).
+function freeKbOf () {
+  local kb
+  kb=$(df -kP "$1" 2>/dev/null | awk 'NR==2{print $4}')
+  [[ "$kb" =~ ^[0-9]+$ ]] || kb=0
+  echo "$kb"
+}
 
-  new_size=$(fileSizeBytes "$extracted_bin")
-  if [[ -z "$new_size" ]]; then
-    prettyBox FAILED "Could not determine size of ${extracted_bin}"
+# Bytes -> KB with a 10% margin for filesystem block overhead, rounded up.
+function withMarginKb () {
+  echo $(( ($1 * 11 / 10 / 1024) + 1 ))
+}
+
+# Size in bytes of an existing binary (following symlinks), or 0.
+function existingSizeBytes () {
+  local size=0
+  [[ -f "$1" ]] && size=$(fileSizeBytes "$1")
+  [[ "$size" =~ ^[0-9]+$ ]] || size=0
+  echo "$size"
+}
+
+# Prints the PID of a running tailscaled, if any.
+function tailscaledPid () {
+  pidof tailscaled 2>/dev/null | awk '{print $1}'
+}
+
+# If both installed binaries are already symlinks into the same directory
+# (a previous --install-to-home install), prints that directory so updates
+# keep using it without the flag having to be repeated.
+function existingHomeInstallDir () {
+  local sbin_bin="$1" bin_bin="$2" d1 d2
+  [[ -L "$sbin_bin" && -L "$bin_bin" ]] || return 1
+  d1="$(dirname "$(readlink "$sbin_bin")")"
+  d2="$(dirname "$(readlink "$bin_bin")")"
+  [[ "$d1" == "$d2" && "$d1" == /* ]] || return 1
+  printf "%s\n" "$d1"
+}
+
+# Checks that the filesystem(s) holding /usr/sbin and /usr/bin can each take
+# a complete new copy of the binary next to the old one (summed when they
+# share a filesystem). Nothing is changed by this function.
+function preflightInPlace () {
+  local extracted_dir="$1" sbin_bin="$2" bin_bin="$3"
+  local s1 s2 n1 n2 m1 m2 free need
+
+  s1=$(existingSizeBytes "${extracted_dir}/tailscale")
+  s2=$(existingSizeBytes "${extracted_dir}/tailscaled")
+  n1=$(withMarginKb "$s1")
+  n2=$(withMarginKb "$s2")
+  m1=$(mountPointOf "$(dirname "$sbin_bin")")
+  m2=$(mountPointOf "$(dirname "$bin_bin")")
+
+  local -a checks
+  if [[ "$m1" == "$m2" ]]; then
+    checks=("$(dirname "$sbin_bin")|$m1|$((n1 + n2))")
+  else
+    checks=("$(dirname "$sbin_bin")|$m1|$n1" "$(dirname "$bin_bin")|$m2|$n2")
+  fi
+
+  local entry dir mnt ok=true
+  for entry in "${checks[@]}"; do
+    IFS='|' read -r dir mnt need <<< "$entry"
+    free=$(freeKbOf "$dir")
+    if (( free < need )); then
+      prettyBox FAILED "Not enough free space on ${mnt} for a safe install (have ${free}KB, need ~${need}KB)."
+      ok=false
+    fi
+  done
+
+  if ! $ok; then
+    prettyBox FAILED "Nothing has been changed. The running Tailscale is untouched."
+    echo "Options:" >&2
+    echo "  * Free up space on the root filesystem and run the script again, or" >&2
+    echo "  * run again with --install-to-home to put the binaries in ${HOME_INSTALL_DIR}" >&2
+    echo "    (free there: $(freeKbOf "$(dirname "$HOME_INSTALL_DIR")")KB) and symlink them from /usr/sbin and /usr/bin." >&2
     return 1
   fi
-
-  method=$(chooseInstallMethod "$dest_bin" "$new_size") || return 1
-
-  if [[ -x "$dest_bin" ]]; then
-    if ! cp -p "$dest_bin" "$backup_bak"; then
-      prettyBox FAILED "Could not back up ${dest_bin}"
-      rm -f "$backup_bak"
-      return 1
-    fi
-  fi
-
-  if [[ "$method" == "safe" ]]; then
-    if ! cp "$extracted_bin" "${dest_bin}.new"; then
-      prettyBox FAILED "Staging ${dest_bin}.new failed"
-      rm -f "${dest_bin}.new"
-      return 1
-    fi
-    chmod 755 "${dest_bin}.new"
-    chown root:root "${dest_bin}.new"
-    if ! mv "${dest_bin}.new" "$dest_bin"; then
-      prettyBox FAILED "Atomic install of ${dest_bin} failed, restoring previous binary"
-      [[ -f "$backup_bak" ]] && cp -p "$backup_bak" "$dest_bin"
-      rm -f "${dest_bin}.new"
-      return 1
-    fi
-  else
-    prettyBox CURRENT "Not enough free space for a fully atomic install of ${dest_bin}; using reduced-safety mode (old binary removed before the new one is copied in)"
-    rm -f "$dest_bin"
-    if ! cp "$extracted_bin" "$dest_bin"; then
-      prettyBox FAILED "Copying new ${dest_bin} failed, restoring previous binary from backup"
-      [[ -f "$backup_bak" ]] && cp -p "$backup_bak" "$dest_bin"
-      return 1
-    fi
-    chmod 755 "$dest_bin"
-    chown root:root "$dest_bin"
-  fi
-
   return 0
 }
 
-# Backs up whatever is currently installed, then replaces it with the
-# validated binaries in $1 (the extracted directory), using the safest
-# method that fits in available disk space per binary. On any failure the
-# previous binaries are restored from backup and the function returns 1.
-function installBinariesAtomic () {
-  local extracted_dir="$1"
-  local sbin_bin="/usr/sbin/${APP_MAIN_NAME}"
-  local bin_bin="/usr/bin/${APP_MAIN_NAME_DEMON}"
+# Checks that $home_dir can hold the new binaries plus a backup of the old
+# ones, and that symlinks can be created next to the installed binaries even
+# on a full root fs. Nothing is changed except a test symlink that is
+# removed again.
+function preflightHome () {
+  local extracted_dir="$1" sbin_bin="$2" bin_bin="$3" home_dir="$4"
+  local parent need free bytes probe d
 
-  # Backups are kept on the extraction filesystem (already confirmed to have
-  # plenty of room by prepare_extraction_target), not next to the live
-  # binaries - the destination filesystem (e.g. a small embedded root fs)
-  # may have too little free space to hold a second copy of each binary.
-  local backup_dir
-  backup_dir="$(dirname "$extracted_dir")/backup"
-  mkdir -p "$backup_dir" || { prettyBox FAILED "Could not create ${backup_dir}"; return 1; }
+  parent="$home_dir"
+  while [[ ! -d "$parent" ]]; do parent="$(dirname "$parent")"; done
 
-  local sbin_bak="${backup_dir}/$(basename "$sbin_bin").bak"
-  local bin_bak="${backup_dir}/$(basename "$bin_bin").bak"
-
-  if ! installOneBinary "${extracted_dir}/tailscale" "$sbin_bin" "$sbin_bak"; then
+  bytes=$(( $(existingSizeBytes "${extracted_dir}/tailscale") + $(existingSizeBytes "${extracted_dir}/tailscaled") ))
+  bytes=$(( bytes + $(existingSizeBytes "$sbin_bin") + $(existingSizeBytes "$bin_bin") ))
+  need=$(withMarginKb "$bytes")
+  free=$(freeKbOf "$parent")
+  if (( free < need )); then
+    prettyBox FAILED "Not enough free space on $(mountPointOf "$parent") for ${home_dir} (have ${free}KB, need ~${need}KB). Nothing has been changed."
     return 1
   fi
 
-  if ! installOneBinary "${extracted_dir}/tailscaled" "$bin_bin" "$bin_bak"; then
-    prettyBox FAILED "Restoring ${sbin_bin} from backup since ${bin_bin} install failed"
-    [[ -f "$sbin_bak" ]] && cp -p "$sbin_bak" "$sbin_bin"
+  for d in "$(dirname "$sbin_bin")" "$(dirname "$bin_bin")"; do
+    probe="${d}/.tailscale-link-test.$$"
+    if ! ln -s "$home_dir/probe" "$probe" 2>/dev/null; then
+      prettyBox FAILED "Cannot create a symlink in ${d} (filesystem full of inodes, or read-only). Nothing has been changed."
+      rm -f "$probe"
+      return 1
+    fi
+    rm -f "$probe"
+  done
+  return 0
+}
+
+# --- Installation ---------------------------------------------------------
+
+# Atomically replaces $2 with a copy of $1: stage as $2.new on the same
+# filesystem, then rename. $2 stays intact until the rename succeeds.
+function atomicReplace () {
+  local src="$1" dest="$2"
+  if ! cp "$src" "${dest}.new"; then
+    rm -f "${dest}.new"
+    return 1
+  fi
+  chmod 755 "${dest}.new"
+  chown root:root "${dest}.new" 2>/dev/null
+  if ! mv -f "${dest}.new" "$dest"; then
+    rm -f "${dest}.new"
+    return 1
+  fi
+  return 0
+}
+
+# Atomically points symlink $2 at $1 (replacing a file or an older link).
+function atomicSymlink () {
+  local target="$1" link="$2" tmp
+  [[ -L "$link" && "$(readlink "$link")" == "$target" ]] && return 0
+  tmp="${link}.lnk.$$"
+  rm -f "$tmp"
+  if ! ln -s "$target" "$tmp"; then
+    rm -f "$tmp"
+    return 1
+  fi
+  if ! mv -f "$tmp" "$link"; then
+    rm -f "$tmp"
+    return 1
+  fi
+  return 0
+}
+
+# Copies the currently installed binary $1 (following symlinks) to $2. For
+# tailscaled, falls back to the running process image (/proc/<pid>/exe) if
+# the file on disk is missing or broken. Returns 0 if there was nothing to
+# back up.
+function backupBinary () {
+  local src="$1" bak="$2" pid
+  if [[ -x "$src" && -s "$src" ]] && { "$src" --version >/dev/null 2>&1 || "$src" version >/dev/null 2>&1; }; then
+    cp -pL "$src" "$bak" && return 0
+    rm -f "$bak"
+    return 1
+  fi
+  if [[ "$(basename "$src")" == "tailscaled" ]]; then
+    pid="$(tailscaledPid)"
+    if [[ -n "$pid" && -r "/proc/${pid}/exe" ]]; then
+      prettyBox CURRENT "${src} is missing or broken on disk; backing up the running tailscaled from /proc/${pid}/exe"
+      cp "/proc/${pid}/exe" "$bak" && chmod 755 "$bak" && return 0
+      rm -f "$bak"
+      return 1
+    fi
+  fi
+  [[ -e "$src" ]] && prettyBox CURRENT "${src} exists but does not run; not backing it up"
+  return 0
+}
+
+# Prints manual recovery instructions after a failed install.
+function printRecoveryHelp () {
+  local backup_dir="$1" pid
+  pid="$(tailscaledPid)"
+  echo "" >&2
+  prettyBox FAILED "Install failed. Backups of the previous binaries are kept in: ${backup_dir}"
+  if [[ -n "$pid" ]]; then
+    echo "tailscaled (PID ${pid}) is still running from memory. Do NOT reboot or stop it" >&2
+    echo "until working binaries are in place, or remote access over Tailscale is lost." >&2
+    echo "The running daemon can always be saved with: cp /proc/${pid}/exe /home/tailscaled.saved" >&2
+  fi
+  echo "Check with: ls -lL /usr/sbin/tailscale /usr/bin/tailscaled; tailscale version" >&2
+}
+
+# Backs up whatever is currently installed into $backup_dir, then installs
+# the validated binaries from $extracted_dir.
+#   mode "inplace": atomic rename into /usr/sbin and /usr/bin.
+#   mode "home":    atomic rename into $home_dir, then symlink from /usr.
+# All space checks have already passed (preflight*). Returns 1 on failure,
+# leaving the backups in place.
+function installBinaries () {
+  local extracted_dir="$1" backup_dir="$2" mode="$3" home_dir="$4"
+  local sbin_bin="$TS_CLI"
+  local bin_bin="$TS_DAEMON"
+  local sbin_bak="${backup_dir}/${APP_MAIN_NAME}.bak"
+  local bin_bak="${backup_dir}/${APP_MAIN_NAME_DEMON}.bak"
+
+  mkdir -p "$backup_dir" || { prettyBox FAILED "Could not create ${backup_dir}"; return 1; }
+  if ! backupBinary "$sbin_bin" "$sbin_bak" || ! backupBinary "$bin_bin" "$bin_bak"; then
+    prettyBox FAILED "Could not back up the current binaries to ${backup_dir}. Nothing has been changed."
+    return 1
+  fi
+
+  if [[ "$mode" == "home" ]]; then
+    mkdir -p "$home_dir" || { prettyBox FAILED "Could not create ${home_dir}. Nothing has been changed."; return 1; }
+
+    # Stage both, and prove they can execute from there (catches a noexec
+    # mount), before anything visible changes.
+    local f
+    for f in "$APP_MAIN_NAME" "$APP_MAIN_NAME_DEMON"; do
+      if ! cp "${extracted_dir}/${f}" "${home_dir}/${f}.new"; then
+        prettyBox FAILED "Could not copy ${f} to ${home_dir}. Nothing has been changed."
+        rm -f "${home_dir}/${APP_MAIN_NAME}.new" "${home_dir}/${APP_MAIN_NAME_DEMON}.new"
+        return 1
+      fi
+      chmod 755 "${home_dir}/${f}.new"
+      chown root:root "${home_dir}/${f}.new" 2>/dev/null
+    done
+    if ! "${home_dir}/${APP_MAIN_NAME}.new" version >/dev/null 2>&1 || \
+       ! "${home_dir}/${APP_MAIN_NAME_DEMON}.new" --version >/dev/null 2>&1; then
+      prettyBox FAILED "Binaries do not run from ${home_dir} (is it mounted noexec?). Nothing has been changed."
+      rm -f "${home_dir}/${APP_MAIN_NAME}.new" "${home_dir}/${APP_MAIN_NAME_DEMON}.new"
+      return 1
+    fi
+    for f in "$APP_MAIN_NAME" "$APP_MAIN_NAME_DEMON"; do
+      if ! mv -f "${home_dir}/${f}.new" "${home_dir}/${f}"; then
+        prettyBox FAILED "Could not move ${f}.new into place in ${home_dir}"
+        return 1
+      fi
+    done
+
+    if ! atomicSymlink "${home_dir}/${APP_MAIN_NAME}" "$sbin_bin"; then
+      prettyBox FAILED "Could not link ${sbin_bin} -> ${home_dir}/${APP_MAIN_NAME}. The old ${sbin_bin} is untouched."
+      return 1
+    fi
+    if ! atomicSymlink "${home_dir}/${APP_MAIN_NAME_DEMON}" "$bin_bin"; then
+      prettyBox FAILED "Could not link ${bin_bin} -> ${home_dir}/${APP_MAIN_NAME_DEMON}. The old ${bin_bin} is untouched; ${sbin_bin} already points to the new CLI."
+      return 1
+    fi
+    prettyBox COMPLETE "Installed into ${home_dir} and linked from ${sbin_bin} and ${bin_bin}"
+    echo "Note: ${home_dir} must be mounted before tailscaled starts at boot." >&2
+    return 0
+  fi
+
+  if ! atomicReplace "${extracted_dir}/${APP_MAIN_NAME}" "$sbin_bin"; then
+    prettyBox FAILED "Installing ${sbin_bin} failed. Nothing has been changed."
+    return 1
+  fi
+  if ! atomicReplace "${extracted_dir}/${APP_MAIN_NAME_DEMON}" "$bin_bin"; then
+    prettyBox FAILED "Installing ${bin_bin} failed. ${bin_bin} is untouched; restoring the previous ${sbin_bin}"
+    if [[ -f "$sbin_bak" ]] && atomicReplace "$sbin_bak" "$sbin_bin"; then
+      prettyBox COMPLETE "Restored previous ${sbin_bin}"
+    else
+      prettyBox FAILED "Could not restore ${sbin_bin}; the new CLI is left in place (it still works with the old daemon)."
+    fi
     return 1
   fi
 
@@ -730,12 +890,39 @@ function installStaticBinaries () {
   local extraction_root
   extraction_root="$(dirname "$extracted_dir")"
 
-  if ! installBinariesAtomic "$extracted_dir"; then
+  local sbin_bin="$TS_CLI"
+  local bin_bin="$TS_DAEMON"
+  local mode="$INSTALL_MODE" home_dir="$HOME_INSTALL_DIR" linked_dir
+  if [[ "$mode" == "inplace" ]] && linked_dir="$(existingHomeInstallDir "$sbin_bin" "$bin_bin")"; then
+    prettyBox CURRENT "Existing install is symlinked into ${linked_dir}; updating it there."
+    mode="home"
+    home_dir="$linked_dir"
+  fi
+
+  # All space checks happen here, before anything is touched.
+  local preflight_ok=true
+  if [[ "$mode" == "home" ]]; then
+    preflightHome "$extracted_dir" "$sbin_bin" "$bin_bin" "$home_dir" || preflight_ok=false
+  else
+    preflightInPlace "$extracted_dir" "$sbin_bin" "$bin_bin" || preflight_ok=false
+  fi
+  if ! $preflight_ok; then
     rm -rf "$extraction_root"
     exit 1
   fi
 
-  rm -rf "$extraction_root"
+  # Backups live next to (not inside) the extraction directory and are only
+  # deleted after a successful install.
+  local backup_dir
+  backup_dir="$(dirname "$extraction_root")/tailscale_backup.$(date +%Y%m%d-%H%M%S)"
+
+  if ! installBinaries "$extracted_dir" "$backup_dir" "$mode" "$home_dir"; then
+    printRecoveryHelp "$backup_dir"
+    echo "The downloaded and verified new binaries are kept in: ${extracted_dir}" >&2
+    exit 1
+  fi
+
+  rm -rf "$extraction_root" "$backup_dir"
 
   if ! uses_systemd; then
     writeInitdScript
@@ -788,6 +975,41 @@ function Install_From_Tailscale_Script () {
 }
 
 # --- Main ----------------------------------------------------------------
+
+function usage () {
+  cat << __USAGE__
+Usage: $0 [--install-to-home [DIR]] [-h|--help]
+
+  --install-to-home [DIR]  (arm/arm64/386) Install the binaries in DIR
+                           (default ${HOME_INSTALL_DIR}) and symlink them from
+                           /usr/sbin/tailscale and /usr/bin/tailscaled. Use this
+                           when the root filesystem is too small. Later updates
+                           detect the symlinks and keep using DIR.
+  -h, --help               Show this help.
+__USAGE__
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --install-to-home)
+      INSTALL_MODE="home"
+      if [[ -n "${2:-}" && "${2:0:1}" == "/" ]]; then
+        HOME_INSTALL_DIR="${2%/}"
+        shift
+      fi
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      prettyBox FAILED "Unknown option: $1"
+      usage >&2
+      exit 2
+      ;;
+  esac
+  shift
+done
 
 requireRoot
 
