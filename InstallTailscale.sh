@@ -16,7 +16,7 @@
 #   On WAGO targets this script therefore by default:
 #     * installs the binaries in /home (--install-to-home),
 #     * keeps state AND logs in /home (--statedir + TS_LOGS_DIR),
-#     * runs tailscaled with --no-logs-no-support and at lower CPU priority,
+#     * runs tailscaled at lower CPU priority (nice 10),
 #     * caps local log files at start-up,
 #     * warns if /etc/resolv.conf is missing (Tailscale still manages DNS
 #       by default; use --no-accept-dns to leave DNS to WBM),
@@ -188,7 +188,9 @@ function applyWagoDefaults () {
   $IS_WAGO || return 0
   prettyBox CURRENT "WAGO controller detected - using small-root-fs defaults (binaries, state and logs in /home)."
   $INSTALL_MODE_FORCED || INSTALL_MODE="home"
-  $NO_LOGS_FORCED || NO_LOGS_NO_SUPPORT=true
+  # --no-logs-no-support is NOT a WAGO default: a tailnet that requires
+  # logging stops the node right after it connects (Running -> Stopped,
+  # "tailnet requires logging to be enabled"). Local logs live in /home.
 }
 
 # State directory for the selected mode.
@@ -755,14 +757,6 @@ function writeInitdScript () {
   local extra_args=""
   local had_existing=false
   $NO_LOGS_NO_SUPPORT && extra_args="--no-logs-no-support"
-																								
-					
-										  
-														
-			
-	  
-					 
-	
 
   prettyBox CURRENT "Creating ${INIT_SCRIPT} init script (state and logs in ${state_dir})."
 
@@ -788,6 +782,9 @@ MAX_LOGFILE_KB="@MAX_LOGFILE_KB@"
 # (small) root filesystem.
 TS_LOGS_DIR="$STATE_DIR"
 export TS_LOGS_DIR
+# tailscaled's own output (errors, state changes). Kept for troubleshooting
+# instead of being thrown away; size-capped by cap_logs at every start.
+OUTLOG="${STATE_DIR}/tailscaled.out"
 
 # The binaries and state may live on /home, which must be mounted first.
 wait_for_files()
@@ -807,7 +804,7 @@ wait_for_files()
 # Deletes oversized local log files so they can never fill a filesystem.
 cap_logs()
 {
-    for f in "$STATE_DIR"/tailscaled.log*.txt; do
+    for f in "$STATE_DIR"/tailscaled.log*.txt "$OUTLOG"; do
         [ -f "$f" ] || continue
         SIZE_KB=$(( $(wc -c < "$f") / 1024 ))
         if [ "$SIZE_KB" -gt "$MAX_LOGFILE_KB" ]; then
@@ -857,9 +854,16 @@ start()
     mkdir -p /var/run
     cap_logs
 
+    # Run in its own session, detached from any SSH terminal it was started
+    # from (BusyBox setsid execs in place here, so $! stays the daemon's PID).
+    SETSID=""
+    command -v setsid >/dev/null 2>&1 && SETSID="setsid"
+    echo "=== $(date) start: $DAEMON --statedir=$STATE_DIR $EXTRA_ARGS" >> "$OUTLOG"
+
     # Lower CPU priority: on single-core PLCs the control runtime comes first.
     # shellcheck disable=SC2086
-    nice -n 10 "$DAEMON" --state="$STATE" --statedir="$STATE_DIR" $EXTRA_ARGS >/dev/null 2>&1 &
+    $SETSID nice -n 10 "$DAEMON" --state="$STATE" --statedir="$STATE_DIR" $EXTRA_ARGS \
+        </dev/null >>"$OUTLOG" 2>&1 &
 
     PID=$!
     echo "$PID" > "$PIDFILE"
@@ -871,7 +875,16 @@ start()
         return 0
     fi
 
-    echo "ERROR: tailscaled failed to start"
+    # If setsid had to fork, $! was the short-lived parent: look it up.
+    PID="$(pidof tailscaled 2>/dev/null | awk '{print $1}')"
+    if [ -n "$PID" ]; then
+        echo "$PID" > "$PIDFILE"
+        echo "tailscaled started (PID $PID)"
+        return 0
+    fi
+
+    echo "ERROR: tailscaled failed to start - see $OUTLOG"
+    tail -n 20 "$OUTLOG" 2>/dev/null
     rm -f "$PIDFILE"
     return 1
 }
@@ -1149,8 +1162,6 @@ function installStaticBinaries () {
   rm -rf "$extraction_root" "$backup_dir"
 
   configureService "$mode"
-					
-	
 }
 
 # --- amd64 / package-manager install path -------------------------------
@@ -1203,7 +1214,7 @@ function Install_From_Tailscale_Script () {
 function usage () {
   cat << __USAGE__
 Usage: $0 [--install-to-home [DIR]] [--inplace] [--state-dir DIR]
-          [--no-accept-dns] [--with-logs] [-h|--help]
+          [--no-accept-dns] [--no-logs] [-h|--help]
 
   --install-to-home [DIR]  (arm/arm64/386) Install the binaries in DIR
                            (default ${HOME_INSTALL_DIR}) and symlink them from
@@ -1217,8 +1228,9 @@ Usage: $0 [--install-to-home [DIR]] [--inplace] [--state-dir DIR]
   --state-dir DIR          State and log directory in home mode.
   --no-accept-dns          Do not let Tailscale manage /etc/resolv.conf
                            (MagicDNS); leave DNS to the system (WBM on WAGO).
-  --with-logs              Do not pass --no-logs-no-support to tailscaled
-                           (it is passed by default on WAGO).
+  --no-logs                Pass --no-logs-no-support to tailscaled. Only if
+                           the tailnet does not require logging - otherwise
+                           the node is stopped right after connecting.
   -h, --help               Show this help.
 __USAGE__
 }
@@ -1268,7 +1280,12 @@ while [[ $# -gt 0 ]]; do
     --no-accept-dns)
       ACCEPT_DNS=false
       ;;
+    --no-logs)
+      NO_LOGS_NO_SUPPORT=true
+      NO_LOGS_FORCED=true
+      ;;
     --with-logs)
+      # Kept for compatibility; logging is on by default now.
       NO_LOGS_NO_SUPPORT=false
       NO_LOGS_FORCED=true
       ;;
