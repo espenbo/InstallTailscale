@@ -14,7 +14,8 @@ The script now detects WAGO controllers automatically (`/etc/config-tools`, `/et
 - installs the binaries in `/home/tailscale-bin` and symlinks them from `/usr/sbin/tailscale` and `/usr/bin/tailscaled`
 - keeps state **and** local log files in `/home/tailscale-state` (`--statedir`, `TS_LOGS_DIR`)
 - migrates an existing `/var/lib/tailscale` state to `/home/tailscale-state` and deletes the old log files there
-- runs tailscaled with `--no-logs-no-support` and `nice -n 10`, so the control runtime gets the CPU first on single-core PLCs
+- runs tailscaled with `nice -n 10`, so the control runtime gets the CPU first on single-core PLCs
+- writes tailscaled's own output to `/home/tailscale-state/tailscaled.out` for troubleshooting
 - writes an init script that waits for `/home` before starting and deletes local log files over 5 MB at start-up
 - warns if `/etc/resolv.conf` is missing or empty
 
@@ -31,7 +32,7 @@ Check afterwards:
 ```bash
 df -h /                          # root filesystem should keep plenty of free space
 tailscale status                 # node connected
-ps | grep [t]ailscaled           # --statedir=/home/tailscale-state, --no-logs-no-support
+ps | grep [t]ailscaled           # --statedir=/home/tailscale-state
 ls -la /etc/rc.d/S99_tailscale   # autostart link -> /etc/init.d/tailscale
 cat /etc/resolv.conf             # nameserver 100.100.100.100 when MagicDNS is on
 ```
@@ -64,7 +65,7 @@ sudo ./InstallTailscale.sh [options]
 | `--inplace` | Install into `/usr/sbin` and `/usr/bin`, also on WAGO. Refused if it leaves less than 50 MB / 20 % free. |
 | `--state-dir DIR` | State and log directory in home mode (default `/home/tailscale-state`). |
 | `--no-accept-dns` | Do not let Tailscale manage `/etc/resolv.conf` (MagicDNS); leave DNS to the system (WBM on WAGO). |
-| `--with-logs` | Do not pass `--no-logs-no-support` to tailscaled (it is passed by default on WAGO). |
+| `--no-logs` | Pass `--no-logs-no-support` to tailscaled. Only if your tailnet does not require logging - otherwise the node connects and is stopped a second later. |
 | `-h`, `--help` | Show the help text. |
 
 Examples:
@@ -129,6 +130,7 @@ Variables at the top of the script:
 - If no filesystem has room for a safe install, the script stops with a clear error and changes nothing.
 - The generated init script assumes a POSIX `/bin/sh` with `pidof` and `kill -0`; verified on WAGO PTXdist/BusyBox.
 - On systemd systems in home mode, `--statedir` and `TS_LOGS_DIR` must be set in the tailscaled unit by hand; the script prints a reminder.
+- **Do not use `--no-logs-no-support` on a tailnet that requires logging.** `tailscale up` returns without an error, the node reaches *Running* and is switched to *Stopped* a second later (`tailscale status`: "Tailscale is stopped"). `tailscale login` shows the real cause: "tailnet requires logging to be enabled". Earlier versions of this script set the flag on WAGO by default.
 - A copied state was not always accepted after moving to `/home`: on one PFC100 the node came up logged out and had to be logged in again.
 
 # update_tailscale_certificates.sh
