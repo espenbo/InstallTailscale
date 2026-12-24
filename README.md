@@ -1,86 +1,135 @@
-# Install Tailscale.
+# Install Tailscale
+
 Script for automatically finding and installing the right Tailscale package for the current system, and safely updating it later.
-This script detects the platform/architecture/distro, installs Tailscale via the appropriate method for that architecture, and safely updates an existing installation when a newer version is available.
+It detects the platform, architecture and distro, installs Tailscale with the method that fits, and updates an existing installation when a newer version is available.
+
+## WAGO controllers (PFC, CC100, Touch Panel)
+
+**Use the defaults - they keep Tailscale off the small root filesystem.**
+
+In December 2026 a WAGO PFC100 G2 hung completely: the CODESYS KBus watchdog tripped and WBM, SSH and OPC UA stopped responding until the power was cycled. The cause was a full root filesystem (`/` is only 274 MB). Tailscale had put 70 MB of binaries in `/usr` and 28 MB of `tailscaled.log*.txt` in `/var/lib/tailscale`. With no space left, tailscaled could not rewrite `/etc/resolv.conf` and left it missing, so DNS stopped working as well.
+
+The script now detects WAGO controllers automatically (`/etc/config-tools`, `/etc/os-release` or `/usr/bin/codesys3`) and then by default:
+
+- installs the binaries in `/home/tailscale-bin` and symlinks them from `/usr/sbin/tailscale` and `/usr/bin/tailscaled`
+- keeps state **and** local log files in `/home/tailscale-state` (`--statedir`, `TS_LOGS_DIR`)
+- migrates an existing `/var/lib/tailscale` state to `/home/tailscale-state` and deletes the old log files there
+- runs tailscaled with `--no-logs-no-support` and `nice -n 10`, so the control runtime gets the CPU first on single-core PLCs
+- writes an init script that waits for `/home` before starting and deletes local log files over 5 MB at start-up
+- warns if `/etc/resolv.conf` is missing or empty
+
+Tailscale still manages DNS (MagicDNS) by default. Use `--no-accept-dns` to leave DNS to WBM.
+
+Run it on the PLC:
+
+```bash
+bash /home/InstallTailscale.sh
+```
+
+Check afterwards:
+
+```bash
+df -h /                          # root filesystem should keep plenty of free space
+tailscale status                 # node connected
+ps | grep [t]ailscaled           # --statedir=/home/tailscale-state, --no-logs-no-support
+ls -la /etc/rc.d/S99_tailscale   # autostart link -> /etc/init.d/tailscale
+cat /etc/resolv.conf             # nameserver 100.100.100.100 when MagicDNS is on
+```
 
 ## Features
 
-    Version-aware updates: Compares the currently installed version against the latest available version and only updates when needed; skips cleanly if already up to date.
-    Two install paths: amd64 uses Tailscale's official per-distro install script (apt/yum/zypper/...), scraped live from the stable package page. arm, arm64 and 386 download Tailscale's static binaries and install them to /usr/sbin/tailscale and /usr/bin/tailscaled, with an init.d service for systems without systemd (e.g. embedded/WAGO PLC targets).
-    Safe atomic upgrades: existing binaries are never deleted before the new ones are downloaded, extracted, and verified to actually run. Old binaries are backed up before being replaced, and restored automatically if anything fails partway through.
-    Space check before anything changes: the script checks that the root filesystem can hold the new binaries next to the old ones before touching anything, and aborts with "Nothing has been changed" if not. Deleting the old binary is never counted as freeing space, because a running tailscaled keeps its deleted binary allocated until it exits. (An earlier "reduced-safety mode" relied on that and could leave a WAGO PFC with no working binaries on a full root filesystem.)
-    Install to /home on small root filesystems: with --install-to-home [DIR] (default /home/tailscale-bin) the binaries are placed in DIR and /usr/sbin/tailscale and /usr/bin/tailscaled become symlinks to them. The script checks that DIR is not mounted noexec before switching. Later runs detect the symlinks and keep updating DIR without the flag. DIR must be mounted before tailscaled starts at boot.
-    Backups are kept on failure: the previous binaries are backed up (from /proc/<pid>/exe if the file on disk is broken) and the backup and the downloaded binaries are only deleted after a successful install. On failure their paths are printed together with recovery hints.
-    BusyBox-compatible: avoids GNU-only flags (e.g. uses wc -c instead of stat -c%s, plain sed/awk instead of grep -P) since several embedded BusyBox builds ship reduced tool variants.
-    Systemd and init.d support: checks if the system uses systemd and uses systemctl or a generated /etc/init.d/tailscale script (with PID-file repair and pidof fallback) accordingly.
-    Decoupled restart: offers to restart tailscaled after install, including an optional detached restart so it survives the SSH-over-Tailscale session it may itself interrupt.
-    Log Management: Outputs the installation process steps to a logfile for troubleshooting and records.
+- **Version-aware updates.** Compares the installed version with the latest available one and only updates when needed. When the version is already current, it still checks the init script and, on WAGO, moves an installation on the root filesystem to `/home`.
+- **Two install paths.** amd64 uses Tailscale's official per-distro install commands (apt/yum/zypper/...), read live from the stable package page. arm, arm64 and 386 download Tailscale's static binaries and install them with an init.d service, for systems without systemd (e.g. embedded/WAGO targets).
+- **Safe atomic upgrades.** Existing binaries are never removed before the new ones are downloaded, extracted and verified to run. They are only ever replaced by an atomic rename.
+- **Space checks before anything changes.** Every check runs first, and the script aborts with "Nothing has been changed" if one fails. A deleted binary is never counted as freed space, because a running tailscaled keeps it allocated until it exits.
+- **Free space left after the install.** An in-place install is refused if it would leave less than 50 MB or 20 % free on the target filesystem.
+- **Never staged on a RAM disk.** Downloads and extraction are never placed on tmpfs/ramfs, which would use the PLC's memory.
+- **Install to `/home`.** With `--install-to-home [DIR]` (default on WAGO) the binaries go to DIR and `/usr/sbin/tailscale` and `/usr/bin/tailscaled` become symlinks. The script checks that DIR is persistent and not mounted `noexec` before switching. Later runs detect the symlinks and keep updating DIR.
+- **Backups kept on failure.** The previous binaries are backed up (from `/proc/<pid>/exe` if the file on disk is broken). Backups and downloads are only deleted after a successful install; on failure their paths are printed with recovery hints.
+- **Init script kept up to date.** An existing `/etc/init.d/tailscale` that differs from the current version is backed up to `.bak` and replaced. Autostart uses `/etc/rc.d/S99_tailscale` (WAGO) or `update-rc.d`.
+- **Restart before login.** tailscaled is restarted first, optionally detached so the restart survives the SSH-over-Tailscale session it may interrupt. The script waits for the restart to finish, tells the states *running*, *logged out* and *stopped* apart, and offers `tailscale up` when the node is not connected.
+- **BusyBox-compatible.** Avoids GNU-only flags (e.g. `wc -c` instead of `stat -c%s`, plain sed/awk instead of `grep -P`).
+- **Clock check.** Stops with a clear message, after trying NTP, if the system clock is older than `MIN_PLAUSIBLE_DATE` - otherwise TLS fails with a confusing curl error.
+- **Log file.** The installation steps are written to `output.txt`.
 
-Dependencies
+## Usage
 
-    curl: For fetching data and binaries from Tailscale's repository.
-    tar: For extracting the downloaded archives.
-    sed, awk: For parsing the Tailscale download page.
-    wc, df: For portable size/free-space checks (chosen deliberately over stat -c%s, which some embedded BusyBox builds lack).
-    Must be run as root - the script checks this itself and exits if not.
+```bash
+sudo ./InstallTailscale.sh [options]
+```
 
-Usage
+| Option | Effect |
+|---|---|
+| `--install-to-home [DIR]` | (arm/arm64/386) Install the binaries in DIR (default `/home/tailscale-bin`) and symlink them from `/usr`. State and logs go to the state directory. **Default on WAGO.** |
+| `--inplace` | Install into `/usr/sbin` and `/usr/bin`, also on WAGO. Refused if it leaves less than 50 MB / 20 % free. |
+| `--state-dir DIR` | State and log directory in home mode (default `/home/tailscale-state`). |
+| `--no-accept-dns` | Do not let Tailscale manage `/etc/resolv.conf` (MagicDNS); leave DNS to the system (WBM on WAGO). |
+| `--with-logs` | Do not pass `--no-logs-no-support` to tailscaled (it is passed by default on WAGO). |
+| `-h`, `--help` | Show the help text. |
 
-To run the script, navigate to the directory containing the script and run:
+Examples:
 
-bash
+```bash
+sudo ./InstallTailscale.sh                                  # auto-detect; on WAGO installs to /home
+sudo ./InstallTailscale.sh --install-to-home /home/ts       # binaries in a directory of your choice
+sudo ./InstallTailscale.sh --no-accept-dns                  # keep DNS from WBM
+```
 
-sudo ./InstallTailscale.sh
+## Dependencies
 
-If the root filesystem is too small (typical on WAGO PFC, where / is ~274MB and /home has >1GB free):
+- `curl` - fetching the package page and binaries
+- `tar` - extracting the archives
+- `sed`, `awk` - parsing the download page
+- `wc`, `df` - portable size and free-space checks
+- Must be run as root; the script checks this itself.
 
-sudo ./InstallTailscale.sh --install-to-home            # installs to /home/tailscale-bin
-sudo ./InstallTailscale.sh --install-to-home /home/ts   # or a directory of your choice
+## Script functions
 
-Script Functions
-requireRoot
+| Function | Purpose |
+|---|---|
+| `requireRoot` | Exits if not run as root. |
+| `prettyBox` | Coloured status lines (CURRENT, COMPLETE, FAILED). |
+| `checkSystemClock` | Checks the clock and tries NTP if it looks wrong. |
+| `detectWago`, `applyWagoDefaults` | Detect a WAGO controller and apply the WAGO defaults unless overridden. |
+| `detectplatform`, `detectarchitecture`, `loadOsRelease` | Detect OS, CPU architecture and distro. |
+| `installStaticBinaries` | The arm/arm64/386 path: version check, download, preflight, install, service configuration. |
+| `downloadAndStageBinaries` | Downloads and extracts the tarball and verifies that both binaries run. |
+| `preflightInPlace`, `preflightHome` | All space and filesystem checks, before anything is changed. |
+| `installBinaries` | Backs up and installs the binaries (atomic rename, or into `/home` with symlinks). |
+| `migrateStateDir` | Copies an old `/var/lib/tailscale` state to the new state directory and deletes old log files. |
+| `writeInitdScript`, `ensureAutostart` | Writes or updates `/etc/init.d/tailscale` and enables it at boot. |
+| `promptRestartTailscaled` | Restarts tailscaled, optionally detached, and waits for it. |
+| `daemonState`, `waitForDaemon` | Report whether tailscaled is running, logged out, stopped or not answering. |
+| `enforceDnsPolicy` | Applies `--no-accept-dns` and warns if `/etc/resolv.conf` is missing. |
+| `Install_From_Tailscale_Script` | Looks up and runs Tailscale's official per-distro install commands (amd64). |
 
-Exits if the script is not run as root.
-prettyBox
+## Configuration
 
-Displays messages in colored text boxes according to the message type (e.g., CURRENT, COMPLETE, FAILED).
-detectplatform, detectarchitecture, loadOsRelease
+Variables at the top of the script:
 
-Detect the OS, CPU architecture, and distro/version.
-installStaticBinaries
+| Variable | Default | Meaning |
+|---|---|---|
+| `URL` | `https://pkgs.tailscale.com/stable/` | Download source. |
+| `LOGFILE` | `output.txt` | Log file. |
+| `MIN_REQUIRED_SPACE_MB` | 200 | Free space needed on the filesystem used for download, extraction and backups. |
+| `HOME_INSTALL_DIR` | `/home/tailscale-bin` | Binary directory in home mode. |
+| `HOME_STATE_DIR` | `/home/tailscale-state` | State and log directory in home mode. |
+| `ROOT_MIN_FREE_AFTER_MB` / `_PCT` | 50 / 20 | Minimum free space left after an in-place install. |
+| `MAX_LOGFILE_KB` | 5120 | Local log files larger than this are deleted when tailscaled starts. |
+| `MIN_PLAUSIBLE_DATE` | 2026-12-01 | The clock must be later than this. Move it forward now and then, but keep it in the past. |
 
-The arm/arm64/386 install/update path: compares installed vs. available version, downloads, and installs.
-downloadAndStageBinaries
+## System requirements
 
-Downloads and extracts the tarball, validating that both binaries actually run before anything is installed.
-installBinariesAtomic, installOneBinary, chooseInstallMethod
+- Linux or Darwin.
+- amd64, 386, arm64 or arm (armv6l/armv7l).
+- Root privileges.
 
-Back up and install each binary using the safest method that fits in available disk space, with rollback on failure.
-writeInitdScript
+## Known issues
 
-Installs or updates /etc/init.d/tailscale, with backup and rollback.
-promptRestartTailscaled
-
-Restarts tailscaled via systemctl or the init.d script, with an optional detached mode.
-Install_From_Tailscale_Script
-
-Looks up and runs Tailscale's official per-distro install commands (the amd64 path).
-Configuration
-
-    URL: Modify the URL variable to change the download source. Currently set to Tailscale's stable package repository.
-    LOGFILE: Defines the path to the logfile. Default is output.txt.
-    MIN_REQUIRED_SPACE_MB: Minimum free space required on a filesystem to be used for downloading/extracting/backing up binaries. Default 200MB.
-    OS1, OS_type, OS_ID, OS_NAME, VERSION_ID, VERSION_CODENAME: These are automatically determined by the script but can be manually set for testing in different environments.
-
-System Requirements
-
-    Linux or Darwin operating systems.
-    Supported architectures include amd64, 386, arm64, and arm (covers armv6l/armv7l).
-    Root privileges.
-
-Known Issues
-
-    On filesystems too small even for the low-space fallback (i.e. not enough room for the version-to-version size difference), the update fails with a clear error rather than partially installing.
-    The generated init.d script assumes a POSIX-ish /bin/sh with pidof and kill -0 support; verified on WAGO PTXdist-based BusyBox systems.
+- If no filesystem has room for a safe install, the script stops with a clear error and changes nothing.
+- The generated init script assumes a POSIX `/bin/sh` with `pidof` and `kill -0`; verified on WAGO PTXdist/BusyBox.
+- On systemd systems in home mode, `--statedir` and `TS_LOGS_DIR` must be set in the tailscaled unit by hand; the script prints a reminder.
+- A copied state was not always accepted after moving to `/home`: on one PFC100 the node came up logged out and had to be logged in again.
 
 # update_tailscale_certificates.sh
 
