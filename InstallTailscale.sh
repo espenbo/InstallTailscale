@@ -6,6 +6,23 @@
 #   amd64            -> official per-distro install script (apt/yum/zypper/...)
 #   arm / arm64 / 386 -> static binaries + init.d service (for distros without
 #                        a package manager entry, e.g. embedded/WAGO targets)
+#
+# WAGO PFC/CC100/TP (detected automatically):
+#   The root filesystem is tiny (~274MB on a PFC100 G2, ~60MB free from the
+#   factory). In Dec 2026 a PFC100 hung completely - CODESYS KBus watchdog,
+#   WBM, SSH and OPC UA all dead - because Tailscale filled "/": binaries 70MB
+#   in /usr plus 28MB of tailscaled.log*.txt in /var/lib/tailscale, and
+#   tailscaled then failed to rewrite /etc/resolv.conf and left it missing.
+#   On WAGO targets this script therefore by default:
+#     * installs the binaries in /home (--install-to-home),
+#     * keeps state AND logs in /home (--statedir + TS_LOGS_DIR),
+#     * runs tailscaled with --no-logs-no-support and at lower CPU priority,
+#     * caps local log files at start-up,
+#     * warns if /etc/resolv.conf is missing (Tailscale still manages DNS
+#       by default; use --no-accept-dns to leave DNS to WBM),
+#     * migrates an existing /var/lib/tailscale state into /home,
+#     * refuses an in-place install that leaves the root fs with too little
+#       free space.
 
 set -u
 
@@ -35,14 +52,34 @@ TS_DAEMON="/usr/bin/${APP_MAIN_NAME_DEMON}"
 # "home":    install to HOME_INSTALL_DIR and symlink from /usr/sbin, /usr/bin
 #            (--install-to-home), for root filesystems that are too small.
 INSTALL_MODE="inplace"
+INSTALL_MODE_FORCED=false
 HOME_INSTALL_DIR="/home/tailscale-bin"
+# State directory used in "home" mode. tailscaled's local log files
+# (tailscaled.log1.txt/log2.txt, which grew to 28MB on a WAGO PFC) are
+# written here too via TS_LOGS_DIR.
+HOME_STATE_DIR="/home/tailscale-state"
+OLD_STATE_DIR="/var/lib/tailscale"
+# An in-place install must leave at least this much free on the target
+# filesystem (both conditions), otherwise it is refused.
+ROOT_MIN_FREE_AFTER_MB=50
+ROOT_MIN_FREE_AFTER_PCT=20
+# Local tailscaled log files larger than this are deleted by the init script
+# before tailscaled starts.
+MAX_LOGFILE_KB=5120
+# Let Tailscale manage DNS (MagicDNS). --no-accept-dns leaves DNS to the
+# system (on WAGO: WBM).
+ACCEPT_DNS=true
+# Extra tailscaled arguments written into the init script.
+NO_LOGS_NO_SUPPORT=false
+NO_LOGS_FORCED=false
+IS_WAGO=false
 
 # Rough floor for a "plausible" system clock. WAGO PFC targets can boot with
 # an unset RTC (dead backup battery, never NTP-synced) at an arbitrary early
 # date, which makes TLS certificate validation fail with a confusing curl
 # error rather than an obvious clock error. Bump this forward occasionally
 # so it doesn't itself become stale.
-MIN_PLAUSIBLE_DATE="2026-07-07"
+MIN_PLAUSIBLE_DATE="2026-12-01"
 NTP_SERVERS=(pool.ntp.org time.google.com time.cloudflare.com)
 
 echo "" > "$LOGFILE"
@@ -136,6 +173,39 @@ function checkSystemClock () {
   echo "Set it manually, e.g.: date -s \"YYYY-MM-DD HH:MM:SS\"" >&2
   echo "Then re-run this script." >&2
   return 1
+}
+
+# True on WAGO controllers (PFC100/200, CC100, Touch Panel 600 ...).
+function detectWago () {
+  if [[ -d /etc/config-tools ]] || grep -qi wago /etc/os-release 2>/dev/null \
+     || [[ -x /usr/bin/codesys3 ]]; then
+    IS_WAGO=true
+  fi
+}
+
+# Applies the WAGO defaults unless the user overrode them on the command line.
+function applyWagoDefaults () {
+  $IS_WAGO || return 0
+  prettyBox CURRENT "WAGO controller detected - using small-root-fs defaults (binaries, state and logs in /home)."
+  $INSTALL_MODE_FORCED || INSTALL_MODE="home"
+  $NO_LOGS_FORCED || NO_LOGS_NO_SUPPORT=true
+}
+
+# State directory for the selected mode.
+function stateDirForMode () {
+  if [[ "$1" == "home" ]]; then
+    echo "$HOME_STATE_DIR"
+  else
+    echo "$OLD_STATE_DIR"
+  fi
+}
+
+# True if $1 is on a RAM-backed filesystem (tmpfs/ramfs/devtmpfs).
+function isRamFs () {
+  local mnt type
+  mnt="$(df -kP "$1" 2>/dev/null | awk 'NR==2{print $NF}')"
+  type="$(awk -v m="$mnt" '$2==m{t=$3} END{print t}' /proc/mounts 2>/dev/null)"
+  [[ "$type" == "tmpfs" || "$type" == "ramfs" || "$type" == "devtmpfs" ]]
 }
 
 function getInstalledVersion () {
@@ -240,6 +310,11 @@ function find_available_mountpoint () {
     local mount avail
     mount=$(awk '{print $NF}' <<< "$line")
     avail=$(awk '{print $(NF-2)}' <<< "$line")
+    # Never stage ~200MB on a RAM disk: on a 512MB PLC that starves the
+    # runtime of memory.
+    if isRamFs "$mount"; then
+      continue
+    fi
     if [[ "$avail" =~ ^[0-9]+$ ]] && (( avail >= min_space_kb )) && (( avail > best_space_kb )); then
       best_space_kb=$avail
       best_point=$mount
@@ -402,12 +477,28 @@ function preflightInPlace () {
     checks=("$(dirname "$sbin_bin")|$m1|$n1" "$(dirname "$bin_bin")|$m2|$n2")
   fi
 
-  local entry dir mnt ok=true
+  local entry dir mnt ok=true total left min_left
   for entry in "${checks[@]}"; do
     IFS='|' read -r dir mnt need <<< "$entry"
     free=$(freeKbOf "$dir")
     if (( free < need )); then
       prettyBox FAILED "Not enough free space on ${mnt} for a safe install (have ${free}KB, need ~${need}KB)."
+      ok=false
+      continue
+    fi
+    # Also require headroom AFTER the install. The old binaries are replaced,
+    # but tailscaled keeps a deleted binary allocated until it restarts, so
+    # their space is not counted as freed. A root fs left nearly full is what
+    # took a WAGO PFC down (logs, resolv.conf and the runtime all need room).
+    total=$(df -kP "$dir" 2>/dev/null | awk 'NR==2{print $2}')
+    [[ "$total" =~ ^[0-9]+$ ]] || total=0
+    left=$(( free - need ))
+    min_left=$(( ROOT_MIN_FREE_AFTER_MB * 1024 ))
+    if (( total * ROOT_MIN_FREE_AFTER_PCT / 100 > min_left )); then
+      min_left=$(( total * ROOT_MIN_FREE_AFTER_PCT / 100 ))
+    fi
+    if (( left < min_left )); then
+      prettyBox FAILED "Installing on ${mnt} would leave only ${left}KB free (minimum ${min_left}KB = ${ROOT_MIN_FREE_AFTER_MB}MB and ${ROOT_MIN_FREE_AFTER_PCT}% of ${total}KB)."
       ok=false
     fi
   done
@@ -433,6 +524,11 @@ function preflightHome () {
 
   parent="$home_dir"
   while [[ ! -d "$parent" ]]; do parent="$(dirname "$parent")"; done
+
+  if isRamFs "$parent"; then
+    prettyBox FAILED "${home_dir} is on a RAM filesystem (lost at reboot, uses PLC memory). Choose a persistent directory. Nothing has been changed."
+    return 1
+  fi
 
   bytes=$(( $(existingSizeBytes "${extracted_dir}/tailscale") + $(existingSizeBytes "${extracted_dir}/tailscaled") ))
   bytes=$(( bytes + $(existingSizeBytes "$sbin_bin") + $(existingSizeBytes "$bin_bin") ))
@@ -635,27 +731,40 @@ function promptRestartTailscaled () {
   fi
 
   if [[ "$detach_response" =~ ^[Yy]$ ]]; then
-    nohup bash -c "$restart_cmd" >/tmp/tailscale-restart.log 2>&1 </dev/null &
+    rm -f /tmp/tailscale-restart.log
+    nohup bash -c "$restart_cmd; echo RESTART-DONE" >/tmp/tailscale-restart.log 2>&1 </dev/null &
     disown
     prettyBox COMPLETE "Restart triggered in the background. Check /tmp/tailscale-restart.log and 'tailscale status' after reconnecting."
+    # Wait for the background restart to finish (stop can take 10 s), so the
+    # checks below do not look at a daemon that is about to be stopped.
+    local i
+    for i in $(seq 1 30); do
+      grep -q "RESTART-DONE" /tmp/tailscale-restart.log 2>/dev/null && break
+      sleep 1
+    done
   else
     bash -c "$restart_cmd" | tee -a "$LOGFILE"
   fi
 }
 
+# Writes the init script for state directory $1. An existing script that
+# differs is backed up and replaced: an old script would keep state and logs
+# on the root filesystem, which is exactly the failure this guards against.
 function writeInitdScript () {
+  local state_dir="$1"
+  local extra_args=""
   local had_existing=false
-  if [[ -f "$INIT_SCRIPT" ]]; then
-    prettyBox CURRENT "${INIT_SCRIPT} already exists. Overwrite with the current version? (y/N)"
-    read -r response
-    if ! [[ "$response" =~ ^[Yy]$ ]]; then
-      prettyBox CURRENT "${INIT_SCRIPT} left unchanged."
-      return
-    fi
-    had_existing=true
-  fi
+  $NO_LOGS_NO_SUPPORT && extra_args="--no-logs-no-support"
+																								
+					
+										  
+														
+			
+	  
+					 
+	
 
-  prettyBox CURRENT "Creating ${INIT_SCRIPT} init script."
+  prettyBox CURRENT "Creating ${INIT_SCRIPT} init script (state and logs in ${state_dir})."
 
   local new_script="${INIT_SCRIPT}.new"
   cat > "$new_script" << '__INIT__'
@@ -670,8 +779,43 @@ function writeInitdScript () {
 ### END INIT INFO
 
 DAEMON="/usr/bin/tailscaled"
-STATE="/var/lib/tailscale/tailscaled.state"
+STATE_DIR="@STATE_DIR@"
+STATE="${STATE_DIR}/tailscaled.state"
 PIDFILE="/var/run/tailscaled.pid"
+EXTRA_ARGS="@EXTRA_ARGS@"
+MAX_LOGFILE_KB="@MAX_LOGFILE_KB@"
+# Local log files go to the state directory, not /var/lib/tailscale on the
+# (small) root filesystem.
+TS_LOGS_DIR="$STATE_DIR"
+export TS_LOGS_DIR
+
+# The binaries and state may live on /home, which must be mounted first.
+wait_for_files()
+{
+    COUNT=0
+    while [ ! -x "$DAEMON" ] || [ ! -d "$(dirname "$STATE_DIR")" ]; do
+        COUNT=$((COUNT + 1))
+        if [ "$COUNT" -ge 30 ]; then
+            echo "ERROR: $DAEMON or $(dirname "$STATE_DIR") not available after 30 s"
+            return 1
+        fi
+        sleep 1
+    done
+    return 0
+}
+
+# Deletes oversized local log files so they can never fill a filesystem.
+cap_logs()
+{
+    for f in "$STATE_DIR"/tailscaled.log*.txt; do
+        [ -f "$f" ] || continue
+        SIZE_KB=$(( $(wc -c < "$f") / 1024 ))
+        if [ "$SIZE_KB" -gt "$MAX_LOGFILE_KB" ]; then
+            echo "Removing oversized log $f (${SIZE_KB} KB)"
+            rm -f "$f"
+        fi
+    done
+}
 
 get_pid()
 {
@@ -708,10 +852,14 @@ start()
 
     echo "Starting tailscaled..."
 
-    mkdir -p /var/lib/tailscale
+    wait_for_files || return 1
+    mkdir -p "$STATE_DIR"
     mkdir -p /var/run
+    cap_logs
 
-    "$DAEMON" --state="$STATE" >/dev/null 2>&1 &
+    # Lower CPU priority: on single-core PLCs the control runtime comes first.
+    # shellcheck disable=SC2086
+    nice -n 10 "$DAEMON" --state="$STATE" --statedir="$STATE_DIR" $EXTRA_ARGS >/dev/null 2>&1 &
 
     PID=$!
     echo "$PID" > "$PIDFILE"
@@ -808,6 +956,21 @@ esac
 exit $?
 __INIT__
 
+  # Fill in the placeholders (paths contain only / - _ . and letters).
+  sed -i -e "s#@STATE_DIR@#${state_dir}#" -e "s#@EXTRA_ARGS@#${extra_args}#" \
+         -e "s#@MAX_LOGFILE_KB@#${MAX_LOGFILE_KB}#" "$new_script"
+
+  if [[ -f "$INIT_SCRIPT" ]]; then
+    if cmp -s "$new_script" "$INIT_SCRIPT"; then
+      prettyBox COMPLETE "${INIT_SCRIPT} is already up to date."
+      rm -f "$new_script"
+      ensureAutostart
+      return 0
+    fi
+    prettyBox CURRENT "${INIT_SCRIPT} differs from the current version; backing it up to ${INIT_SCRIPT}.bak and replacing it."
+    had_existing=true
+  fi
+
   if ! sh -n "$new_script" 2>/dev/null; then
     prettyBox FAILED "Generated init script failed syntax check, nothing changed"
     rm -f "$new_script"
@@ -835,17 +998,67 @@ __INIT__
   fi
 
   prettyBox COMPLETE "Installed ${INIT_SCRIPT}"
+  ensureAutostart
+}
 
-  if [[ ! -e /etc/rc.d/S99_tailscale ]]; then
+function ensureAutostart () {
+  if [[ -d /etc/rc.d && ! -e /etc/rc.d/S99_tailscale ]]; then
     ln -s "$INIT_SCRIPT" /etc/rc.d/S99_tailscale 2>/dev/null
   fi
 
-  if command -v update-rc.d >/dev/null; then
+  if [[ -L /etc/rc.d/S99_tailscale ]]; then
+    prettyBox COMPLETE "Autostart enabled (/etc/rc.d/S99_tailscale)."
+  elif command -v update-rc.d >/dev/null; then
     update-rc.d tailscale defaults
     prettyBox COMPLETE "Tailscale init script created and enabled with update-rc.d."
   else
-    prettyBox CURRENT "update-rc.d is not available. Manual enablement may be required."
+    prettyBox CURRENT "No /etc/rc.d and no update-rc.d - enable ${INIT_SCRIPT} at boot manually."
   fi
+}
+
+# Copies an existing state from OLD_STATE_DIR to $1 (without log files) so the
+# node keeps its identity and does not have to be re-authorised, and deletes
+# the old log files to free the root filesystem. The old state file itself is
+# left in place as a backup (a few KB). Safe to run while tailscaled is
+# running: the daemon only switches to the new directory when restarted.
+function migrateStateDir () {
+  local new_dir="$1"
+  [[ "$new_dir" == "$OLD_STATE_DIR" ]] && return 0
+
+  mkdir -p "$new_dir" || { prettyBox FAILED "Could not create ${new_dir}"; return 1; }
+  chmod 700 "$new_dir"
+
+  if [[ -f "${OLD_STATE_DIR}/tailscaled.state" && ! -f "${new_dir}/tailscaled.state" ]]; then
+    prettyBox CURRENT "Moving Tailscale state from ${OLD_STATE_DIR} to ${new_dir}"
+    local item
+    for item in "${OLD_STATE_DIR}"/* ; do
+      [[ -e "$item" ]] || continue
+      case "$(basename "$item")" in
+        tailscaled.log*.txt) continue ;;
+      esac
+      cp -a "$item" "${new_dir}/" || { prettyBox FAILED "Could not copy ${item} to ${new_dir}"; return 1; }
+    done
+    prettyBox COMPLETE "State copied to ${new_dir} (old ${OLD_STATE_DIR}/tailscaled.state kept as backup)."
+  fi
+
+  if ls "${OLD_STATE_DIR}"/tailscaled.log*.txt >/dev/null 2>&1; then
+    rm -f "${OLD_STATE_DIR}"/tailscaled.log*.txt
+    prettyBox COMPLETE "Removed old log files from ${OLD_STATE_DIR}"
+  fi
+  return 0
+}
+
+# Writes the init script and migrates state for $1 (install mode).
+function configureService () {
+  local mode="$1" state_dir
+  state_dir="$(stateDirForMode "$mode")"
+  migrateStateDir "$state_dir" || return 1
+  if ! uses_systemd; then
+    writeInitdScript "$state_dir" || return 1
+  elif [[ "$state_dir" != "$OLD_STATE_DIR" ]]; then
+    prettyBox CURRENT "systemd system: set --statedir=${state_dir} and TS_LOGS_DIR=${state_dir} in the tailscaled unit yourself."
+  fi
+  echo "Root filesystem now: $(df -h / | awk 'NR==2{print $4" free ("$5" used)"}')" >&2
 }
 
 # --- Per-architecture install paths ------------------------------------
@@ -868,12 +1081,23 @@ function installStaticBinaries () {
   echo "Installed version: ${current_version:-not installed}"
   echo "Available version:  ${target_version:-unknown} (${filename})"
 
-  if [[ -n "$current_version" && "$current_version" == "$target_version" ]]; then
-    prettyBox COMPLETE "Tailscale ${current_version} is already up to date. Nothing to do."
-    return 0
+  local up_to_date=false
+  [[ -n "$current_version" && "$current_version" == "$target_version" ]] && up_to_date=true
+
+  if $up_to_date; then
+    local cur_dir
+    if [[ "$INSTALL_MODE" == "home" ]] && ! cur_dir="$(existingHomeInstallDir "$TS_CLI" "$TS_DAEMON")"; then
+      prettyBox CURRENT "Tailscale ${current_version} is up to date but installed on the root filesystem; relocating to ${HOME_INSTALL_DIR}."
+    else
+      prettyBox COMPLETE "Tailscale ${current_version} is already up to date. Checking service configuration only."
+      local cfg_mode="inplace"
+      cur_dir="$(existingHomeInstallDir "$TS_CLI" "$TS_DAEMON")" && cfg_mode="home"
+      configureService "$cfg_mode"
+      return $?
+    fi
   fi
 
-  if [[ -n "$current_version" ]]; then
+  if [[ -n "$current_version" ]] && ! $up_to_date; then
     prettyBox CURRENT "Update tailscale ${current_version} -> ${target_version}? (y/N)"
     read -r response
     if ! [[ "$response" =~ ^[Yy]$ ]]; then
@@ -924,9 +1148,9 @@ function installStaticBinaries () {
 
   rm -rf "$extraction_root" "$backup_dir"
 
-  if ! uses_systemd; then
-    writeInitdScript
-  fi
+  configureService "$mode"
+					
+	
 }
 
 # --- amd64 / package-manager install path -------------------------------
@@ -978,25 +1202,75 @@ function Install_From_Tailscale_Script () {
 
 function usage () {
   cat << __USAGE__
-Usage: $0 [--install-to-home [DIR]] [-h|--help]
+Usage: $0 [--install-to-home [DIR]] [--inplace] [--state-dir DIR]
+          [--no-accept-dns] [--with-logs] [-h|--help]
 
   --install-to-home [DIR]  (arm/arm64/386) Install the binaries in DIR
                            (default ${HOME_INSTALL_DIR}) and symlink them from
-                           /usr/sbin/tailscale and /usr/bin/tailscaled. Use this
-                           when the root filesystem is too small. Later updates
-                           detect the symlinks and keep using DIR.
+                           /usr/sbin/tailscale and /usr/bin/tailscaled. State
+                           and logs go to the state dir (default
+                           ${HOME_STATE_DIR}). Default on WAGO controllers.
+                           Later updates detect the symlinks and keep using DIR.
+  --inplace                Install into /usr/sbin and /usr/bin even on WAGO.
+                           Refused if it leaves less than ${ROOT_MIN_FREE_AFTER_MB}MB /
+                           ${ROOT_MIN_FREE_AFTER_PCT}% free on the root filesystem.
+  --state-dir DIR          State and log directory in home mode.
+  --no-accept-dns          Do not let Tailscale manage /etc/resolv.conf
+                           (MagicDNS); leave DNS to the system (WBM on WAGO).
+  --with-logs              Do not pass --no-logs-no-support to tailscaled
+                           (it is passed by default on WAGO).
   -h, --help               Show this help.
 __USAGE__
+}
+
+# With --no-accept-dns: turns off Tailscale DNS management on an already
+# logged-in node. Always: warns if /etc/resolv.conf has gone missing (seen on
+# a WAGO PFC when tailscaled could not rewrite it on a full root fs).
+function enforceDnsPolicy () {
+  if ! $ACCEPT_DNS && [[ -n "$(tailscaledPid)" ]] && command -v "$APP_MAIN_NAME" >/dev/null 2>&1; then
+    if "$APP_MAIN_NAME" set --accept-dns=false >/dev/null 2>&1; then
+      prettyBox COMPLETE "Tailscale DNS management disabled (--accept-dns=false)."
+    else
+      prettyBox CURRENT "Could not run 'tailscale set --accept-dns=false' (not logged in yet?). Use 'tailscale up --accept-dns=false'."
+    fi
+  fi
+  if [[ ! -s /etc/resolv.conf ]]; then
+    prettyBox FAILED "/etc/resolv.conf is missing or empty - DNS will not work."
+    if $IS_WAGO; then
+      echo "Fix: re-submit the DNS servers in WBM (Networking > TCP/IP > DNS Server)," >&2
+      echo "or: printf 'nameserver <gateway>\\nnameserver 8.8.8.8\\n' > /etc/resolv.conf" >&2
+    fi
+  fi
 }
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --install-to-home)
       INSTALL_MODE="home"
+      INSTALL_MODE_FORCED=true
       if [[ -n "${2:-}" && "${2:0:1}" == "/" ]]; then
         HOME_INSTALL_DIR="${2%/}"
         shift
       fi
+      ;;
+    --inplace)
+      INSTALL_MODE="inplace"
+      INSTALL_MODE_FORCED=true
+      ;;
+    --state-dir)
+      if [[ -z "${2:-}" || "${2:0:1}" != "/" ]]; then
+        prettyBox FAILED "--state-dir needs an absolute path"
+        exit 2
+      fi
+      HOME_STATE_DIR="${2%/}"
+      shift
+      ;;
+    --no-accept-dns)
+      ACCEPT_DNS=false
+      ;;
+    --with-logs)
+      NO_LOGS_NO_SUPPORT=false
+      NO_LOGS_FORCED=true
       ;;
     -h|--help)
       usage
@@ -1012,6 +1286,12 @@ while [[ $# -gt 0 ]]; do
 done
 
 requireRoot
+
+detectWago
+applyWagoDefaults 2>&1 | tee -a "$LOGFILE"
+# applyWagoDefaults ran in a pipe subshell for logging; apply again here so
+# the variable changes take effect in this shell (it only sets variables).
+applyWagoDefaults 2>/dev/null
 
 checkSystemClock 2>&1 | tee -a "$LOGFILE"
 clock_status=${PIPESTATUS[0]}
@@ -1061,12 +1341,58 @@ if [[ "${install_status:-0}" -ne 0 ]]; then
   exit "$install_status"
 fi
 
+# Restart first so the new binary and init script are in use, then log in.
+# (Asking for login first failed on a fresh install: tailscaled was not
+# running yet - "failed to connect to local tailscaled".)
+promptRestartTailscaled
+
+# Prints the daemon's state: running, loggedout, stopped or noanswer.
+# "tailscale status" exits non-zero when logged out or stopped, but the
+# daemon still answers - only a connection error means it is not there.
+function daemonState () {
+  local out
+  [[ -n "$(tailscaledPid)" ]] || { echo noanswer; return; }
+  if out="$("$APP_MAIN_NAME" status 2>&1)"; then
+    echo running
+  elif grep -qi "logged out\|NeedsLogin" <<< "$out"; then
+    echo loggedout
+  elif grep -qi "stopped" <<< "$out"; then
+    echo stopped
+  else
+    echo noanswer
+  fi
+}
+
+# Waits up to 30 s for tailscaled to answer on its local socket.
+function waitForDaemon () {
+  local i
+  for i in $(seq 1 30); do
+    [[ "$(daemonState)" != "noanswer" ]] && return 0
+    sleep 1
+  done
+  return 1
+}
+
 if command -v "${APP_MAIN_NAME}" >/dev/null; then
-  prettyBox CURRENT "Login and connect to tailscale? (y/N)"
-  read -r response
-  if [[ "$response" =~ ^[Yy]$ ]]; then
-    tailscale up | tee -a "$LOGFILE"
+  if [[ -z "$(tailscaledPid)" ]] && [[ -x "$INIT_SCRIPT" ]] && ! uses_systemd; then
+    prettyBox CURRENT "tailscaled is not running - starting it."
+    "$INIT_SCRIPT" start | tee -a "$LOGFILE"
+  fi
+  if ! waitForDaemon; then
+    prettyBox FAILED "tailscaled does not answer. Start it with: ${INIT_SCRIPT} start, then run: tailscale up"
+  elif [[ "$(daemonState)" != "running" ]]; then
+    prettyBox CURRENT "Tailscale is $(daemonState) (not connected). Run 'tailscale up' now? (y/N)"
+    read -r response
+    if [[ "$response" =~ ^[Yy]$ ]]; then
+      if $ACCEPT_DNS; then
+        tailscale up | tee -a "$LOGFILE"
+      else
+        tailscale up --accept-dns=false | tee -a "$LOGFILE"
+      fi
+    fi
+  else
+    prettyBox COMPLETE "Tailscale is logged in: $("$APP_MAIN_NAME" ip -4 2>/dev/null | head -n1)"
   fi
 fi
 
-promptRestartTailscaled
+enforceDnsPolicy 2>&1 | tee -a "$LOGFILE"
