@@ -37,21 +37,40 @@
 # tail -f /var/log/tailscale_cert_update.log
 
 # Exit on any error
-set -e
-
-# Define log file
+set -eo pipefail
+umask 077
 LOG_FILE="/var/log/tailscale_cert_update.log"
+case "$#:$1" in
+    0:|1:--check-name) ;;
+    *) echo "Usage: $0 [--check-name]" >&2; exit 2 ;;
+esac
 
-# Get the DNSName for the current machine and remove the trailing dot
-TAILSCALE_DNSNAME=$(tailscale status --json | grep "\"DNSName\": \"$(hostname | tr '[:upper:]' '[:lower:]')." | awk -F'"' '{print $4}' | sed 's/\.$//')
-
-# Log the DNS name for debugging
-echo "Detected Tailscale DNS Name: $TAILSCALE_DNSNAME" | tee -a "$LOG_FILE"
-
-if [ -z "$TAILSCALE_DNSNAME" ]; then
-    echo "Error: Unable to determine the Tailscale DNSName. Exiting." | tee -a "$LOG_FILE"
+# Only read the local node. Never guess by matching hostnames against peers.
+status=$(tailscale status --json)
+trap 'echo "Cannot determine local Tailscale name. Check login and JSON format." >&2' ERR
+if command -v jq >/dev/null 2>&1; then
+    name=$(printf '%s\n' "$status" | jq -er '
+        select(.BackendState == "Running") | .Self.DNSName |
+        select(type == "string" and (test("[^a-zA-Z0-9.-]") | not))')
+else
+    # Restricted fallback for the indented Tailscale CLI output on WAGO.
+    name=$(printf '%s\n' "$status" | awk -F '"' '
+        /^[[:space:]]+"BackendState": "Running",?$/ {running++}
+        /^[[:space:]]+"Self": [{]$/ {inside=1; blocks++}
+        /^[[:space:]]+[}],?$/ {inside=0}
+        inside && /^[[:space:]]+"DNSName": "[a-zA-Z0-9.-]+",?$/ {dns=$4; count++}
+        END {if (running!=1 || blocks!=1 || count!=1) exit 1; print dns}')
+fi
+trap - ERR
+unset status
+TAILSCALE_DNSNAME=${name%.}
+label='[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?'
+if ! [[ $TAILSCALE_DNSNAME =~ ^$label[.]$label[.]ts[.]net$ ]]; then
+    echo "Invalid local Tailscale DNS name" >&2
     exit 1
 fi
+echo "Detected Tailscale DNS Name: $TAILSCALE_DNSNAME"
+if [ "$1" = --check-name ]; then exit 0; fi
 
 # Directories for certificates
 CERTS_DIR="/var/lib/tailscale/certs"
@@ -67,6 +86,7 @@ CERT_LINK_DIR="/etc/certificates"
 CERT_KEY_DIR="/etc/certificates/keys"
 
 # Ensure the directories exist
+mkdir -p "$CERTS_DIR"
 mkdir -p "$CERT_LINK_DIR" "$CERT_KEY_DIR"
 chmod 755 "$CERT_LINK_DIR" "$CERT_KEY_DIR"
 
@@ -84,11 +104,11 @@ if [ -f "$CERT_FILE" ]; then
         echo "Certificate is still valid for more than 7 days, skipping renewal." | tee -a "$LOG_FILE"
     else
         echo "Certificate expires soon or is expired, renewing..." | tee -a "$LOG_FILE"
-        tailscale cert "$TAILSCALE_DNSNAME"
+        tailscale cert --cert-file="$CERT_FILE" --key-file="$CERTS_DIR/$TAILSCALE_DNSNAME.key" "$TAILSCALE_DNSNAME"
     fi
 else
     echo "No existing certificate found, generating new one." | tee -a "$LOG_FILE"
-    tailscale cert "$TAILSCALE_DNSNAME"
+    tailscale cert --cert-file="$CERT_FILE" --key-file="$CERTS_DIR/$TAILSCALE_DNSNAME.key" "$TAILSCALE_DNSNAME"
 fi
 
 # Verify that certificate and key files exist
@@ -103,6 +123,7 @@ fi
 # once it existed once -- lighttpd would keep serving a stale, eventually-expired
 # certificate. Now we rebuild whenever the source .crt or .key is newer than the
 # PEM (or the PEM is missing).
+chmod 600 "$CERTS_DIR/$TAILSCALE_DNSNAME.key"
 CERT_CHANGED=false
 if [ ! -f "$PEM_FILE" ] || [ "$CERTS_DIR/$TAILSCALE_DNSNAME.crt" -nt "$PEM_FILE" ] || [ "$CERTS_DIR/$TAILSCALE_DNSNAME.key" -nt "$PEM_FILE" ]; then
     echo "Creating/updating PEM file..." | tee -a "$LOG_FILE"
@@ -122,6 +143,7 @@ fi
 # NOTE: only back up if something is actually there - custom-cert.pem won't
 # exist on a device that has never had a custom cert installed before, and
 # "mv" on a nonexistent source would abort the whole script under "set -e".
+chmod 600 "$PEM_FILE"
 if [ -e "$LIGHTTPD_CERT" ] && [ ! -L "$LIGHTTPD_CERT" ]; then
     echo "Backing up existing lighttpd cert file..." | tee -a "$LOG_FILE"
     mv "$LIGHTTPD_CERT" "${LIGHTTPD_CERT}.bak"
@@ -176,3 +198,4 @@ else
 fi
 
 echo "Certificate update completed successfully!" | tee -a "$LOG_FILE"
+
