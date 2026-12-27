@@ -42,7 +42,15 @@ cat /etc/resolv.conf             # nameserver 100.100.100.100 when MagicDNS is o
 
 The standalone health check reads the local daemon without installing software, changing firewall rules, restarting services or replacing the installer log. Exit code `0` means Tailscale reported no warnings, `3` means it reported warnings and `1` means the status check failed.
 
-On a PFC300 running WAGO kernel `6.6.151-rt78-w05.17.02`, both `CONFIG_NETFILTER_XT_CONNMARK` and `CONFIG_NF_CONNTRACK_MARK` were disabled. Tailscale reported a CONNMARK warning even with an active direct connection. The installer reports this limitation and leaves the firewall configuration alone.
+### PFC300 field test · 27 December 2026
+
+The controller ran PTXdist 2024.12.0 on ARM64 with WAGO kernel `6.6.151-rt78-w05.17.02` and Tailscale 1.106.6.
+
+- The first `--no-restart` run backed up and updated the init script. The second run left it unchanged. Both confirmed the autostart link.
+- A manual `/etc/init.d/tailscale restart` preserved the login. The new daemon used `/home/tailscale-state` on the separate `/home` filesystem.
+- `--check-health` reported the CONNMARK warning even with a direct connection. The kernel configuration showed both `CONFIG_NETFILTER_XT_CONNMARK` and `CONFIG_NF_CONNTRACK_MARK` disabled. The installer left the firewall configuration alone.
+
+Tailscale was already current, so this test did not exercise archive verification, binary replacement or startup after a controller reboot.
 
 ## Features
 
@@ -146,7 +154,7 @@ Variables at the top of the script:
 
 ## Local regression tests
 
-Run `busybox ash tests/busybox.sh` from the repository root. The suite uses temporary files, a local test archive and simulated services. It runs without root or network access.
+Run `busybox ash tests/busybox.sh` from the repository root. The suite uses temporary files, a local test archive, OpenSSL-generated test certificates and simulated services. It requires BusyBox and OpenSSL on the test host. It runs without root or network access.
 
 ## Known issues
 
@@ -157,62 +165,81 @@ Run `busybox ash tests/busybox.sh` from the repository root. The suite uses temp
 
 # update_tailscale_certificates.sh
 
-`update_tailscale_certificates.sh` automates renewing and installing a Tailscale-issued HTTPS certificate for a WAGO PLC's `lighttpd` web management interface. It detects the device's Tailscale DNS name, renews the certificate only when it's actually close to expiry, and points `lighttpd` at it - restarting the web server only when something actually changed. **The previous version was verified end-to-end on a real PFC300** (WAGO 750-8302), including confirming in a browser that the correct certificate (not WAGO's factory default) is served.
+This BusyBox `/bin/sh` script maintains the HTTPS certificate for the WAGO lighttpd management interface. It uses the local node's `Self.DNSName` from `tailscale status --json` and requires a running Tailscale session. It never chooses a peer by hostname.
 
----
+## Before the first update
 
-### Key Features
-
-#### 1. **Dynamic DNS Name Detection**
-
-- Retrieves the device's own DNS name from `tailscale status --json`.
-- Strips the trailing period Tailscale's DNS names carry, for compatibility with `tailscale cert`.
-
-#### 2. **Certificate Management**
-
-- Renews via `tailscale cert` only when the certificate has less than 7 days of validity left.
-- Combines the `.crt` and `.key` into a `.pem` file, rebuilt only when the source files are newer than it (or it's missing) - not on every run.
-
-#### 3. **Web Server Integration**
-
-- Points `/etc/lighttpd/custom-cert.pem` at the PEM file - **not** `https-cert.pem` directly. WAGO's own `/etc/init.d/lighttpd` unconditionally re-symlinks `https-cert.pem` to `custom-cert.pem` (if present) or the factory `default-cert.pem` on every start/reload, so writing to `https-cert.pem` directly gets silently clobbered the moment lighttpd restarts. This was found by testing on a live PFC300: the script reported success, but the browser kept showing WAGO's factory certificate until the target was corrected to `custom-cert.pem`, which is WAGO's actual "bring your own certificate" hook and survives restarts.
-- Only reloads/restarts `lighttpd` when the certificate content or the `custom-cert.pem` symlink target actually changed - a routine cron run that finds nothing to renew doesn't restart the web server.
-
-#### Bugs found and fixed during testing on real hardware
-
-- **Missing PEM staleness check**: a renewed `.crt`/`.key` never got recombined into the PEM lighttpd actually reads, once the PEM existed once.
-- **Wrong lighttpd target** (`https-cert.pem` instead of `custom-cert.pem`) - see above.
-- **`mv` under `set -e`**: backing up an existing cert file with `mv` aborted the whole script if nothing existed yet at the target (e.g. first run on a device with no prior custom cert). Now guarded with an existence check.
-- **openssl stdout leak**: `openssl x509 -checkend ... -noout` prints its own "Certificate will/will not expire" line even with `-noout` (that flag only suppresses the certificate dump). Left unredirected, that text got captured into the same variable as the script's own `echo "valid"`, so the equality check never matched and the script always believed renewal was needed, regardless of actual expiry.
-- **Unconditional lighttpd restart**: previously reloaded/restarted lighttpd on every run, even when nothing changed. Now gated behind an actual content or symlink-target change.
-
----
-
-### How to Set It Up
-
-Save the script as `/usr/local/bin/update_tailscale_certificates.sh` and check the local node name before enabling cron.
+Save the script as `/usr/local/bin/update_tailscale_certificates.sh`. Run the checks as root. Both checks leave files, logs and services unchanged.
 
 ```sh
 /bin/sh /usr/local/bin/update_tailscale_certificates.sh --check-name
+/bin/sh /usr/local/bin/update_tailscale_certificates.sh --check
 ```
 
-Use the following entry in the root crontab. The daily check at 05:00 allows retries during the seven-day renewal window. The script writes its own status log.
+| Command | Checks |
+|---|---|
+| `--check-name` | Reads and validates the local Tailscale DNS name. |
+| `--check` | Checks the certificate dates, DNS name, server purpose, key, combined PEM, links and the SHA256 fingerprint served over HTTPS. Prints the expiry date and fingerprint for a valid pair. |
+| No arguments | Imports, repairs or renews the deployment as needed, then checks the certificate served by lighttpd. |
+
+For `--check`, exit code `0` means the deployment passed, `3` means renewal is due within seven days, `1` indicates a missing, invalid or inconsistent deployment or a failed probe, and `2` indicates incorrect arguments. A first installation with no exported certificate will therefore return `1` before setup. The local certificate is the reference for the HTTPS comparison. Public CA trust is outside this check.
+
+The default TLS endpoint is `127.0.0.1:443`. The script sends the Tailscale DNS name as SNI. If WBM listens on a different address or port, set `TS_HTTPS_ADDR` to the appropriate local `host:port` for checks, updates and cron. A failed HTTPS check after a change triggers recovery.
+
+The controller needs OpenSSL with `x509`, `pkey`, `verify` and `s_client`, BusyBox tools including `timeout`, `cmp`, `mktemp` and `mv -T`, and a Tailscale CLI supporting [cert --min-validity](https://tailscale.com/docs/reference/tailscale-cli). The script uses `jq` when available and otherwise parses the indented CLI output with `awk`.
+
+## Deployment and recovery
+
+- The script reads the running daemon's `--statedir=` option. It falls back to `/home/tailscale-state` when present, then `/var/lib/tailscale`. Set `TS_STATE_DIR` to override this with an existing absolute directory.
+- On a default WAGO installation, the web files live in `/home/tailscale-state/lighttpd/`. The first run can reuse a valid matching pair from `/var/lib/tailscale/certs` or the state directory's `certs` cache. It leaves the originals in place.
+- A missing or mismatched key, invalid certificate or remaining lifetime of seven days or less triggers a new request with `--min-validity=168h`. OpenSSL checks the staged pair before it can become active.
+- The script publishes the certificate, private key and combined PEM together by atomically switching the `current` link. It keeps one prior managed set as `previous`. It repairs the links in `/etc/certificates` and `/etc/certificates/keys`. A pre-existing regular `custom-cert.pem` is backed up in the private web directory.
+- WAGO rebuilds `/etc/lighttpd/https-cert.pem` from `/etc/lighttpd/custom-cert.pem` on startup. The script updates the latter and reloads lighttpd only when the deployment or web link changes. If reload fails it tries a restart. This can briefly interrupt WBM access.
+- If activation or the subsequent HTTPS check fails, the script restores the previous files and links, attempts to reload them, and exits with an error. If recovery fails, it retains the snapshots in `/var/run/tailscale-cert-update.lock` and blocks further updates. Inspect the log, running processes and snapshots before removing a stale lock. The snapshots are on volatile storage.
+
+## Daily renewal check
+
+Run the first update during a maintenance window and verify the result.
+
+```sh
+/bin/sh /usr/local/bin/update_tailscale_certificates.sh
+/bin/sh /usr/local/bin/update_tailscale_certificates.sh --check
+```
+
+Use the following root crontab entry for daily checks at 05:00.
 
 ```cron
 0 5 * * * /bin/sh /usr/local/bin/update_tailscale_certificates.sh
 ```
 
-Check the status log after the first run.
+The script resets `/var/log/tailscale_cert_update.log` when it reaches 64 KiB. Avoid redirecting cron output to the same file.
 
 ```sh
-tail -f /var/log/tailscale_cert_update.log
+tail -n 20 /var/log/tailscale_cert_update.log
 ```
+
+## Certificate migration on a WAGO PFC300
+
+On 27 December 2026, the updater migrated an existing certificate on the controller described above. The SHA256 fingerprint stayed the same throughout the migration.
+
+| Step | Observed result |
+|---|---|
+| Before migration | `--check-name` found the local node. `--check` confirmed that the legacy certificate, key, links and live HTTPS certificate matched. |
+| Deployment | The updater reused the existing pair and switched `/home/tailscale-state/lighttpd/current` to the new set. The directory had mode `0700` and the three files had mode `0600`. |
+| Web server | WAGO's reload stopped and started lighttpd. The HTTPS probe at `127.0.0.1:443` verified the expected certificate through the `https-cert.pem` → `custom-cert.pem` → `current` link chain. |
+| Repeat run | Both `--check` and the next ordinary run returned `0`. The ordinary run verified HTTPS without requesting another certificate or reloading lighttpd. |
+
+After the first migration, only `current` is expected. The updater creates `previous` when it replaces a managed set. The legacy files remain in place.
+
+**Firmware warning.** During reload, lighttpd 1.4.85+wago1 warned that its OpenSSL library had reached end of life. `openssl version -a` reported OpenSSL 3.6.5. The HTTPS check passed. Review [OpenSSL's support notice](https://openssl-library.org/post/2026-11-01-eol34-36/) and [WAGO's security advisories](https://www.wago.com/global/products/automation-technology/psirt) separately when planning firmware maintenance.
+
+Renewal near expiry and rollback after a failed deployment were tested locally with BusyBox, test certificates and a simulated lighttpd service. Both still need verification on the controller.
 
 ---
 
 # update_tailscale_certificates_and_opcua.sh
 
-**Status: experimental / unverified - do not deploy via cron as-is.** This script extends the same certificate logic to also push the Tailscale certificate into the CODESYS OPC UA server's PKI store (`/home/codesys_root/.pki/own/{cert,key}`), converted to DER, and restarts the CODESYS runtime. The `lighttpd` half shares every fix listed above for `update_tailscale_certificates.sh` and is equally trustworthy. **The OPC UA half is not confirmed to work, and the available evidence suggests it likely doesn't**, at least not without further work:
+**Status: experimental / unverified - do not deploy via cron as-is.** This separate script uses older certificate handling to push the Tailscale certificate into the CODESYS OPC UA server's PKI store (`/home/codesys_root/.pki/own/{cert,key}`), converted to DER, and restarts the CODESYS runtime. It does not include the deployment and rollback checks in the standalone lighttpd updater. **The OPC UA half is not confirmed to work, and the available evidence suggests it likely doesn't**, at least not without further work:
 
 - WAGO support has stated the CODESYS OPC UA Server (as opposed to the WAGO OPC UA Server / e!COCKPIT-based firmware) does not support the GDS certificate-push mechanism ([WAGO community, "OPC UA Certificates"](https://www.wago.community/t/opc-ua-certificates/1614/6)).
 - A community user reported getting a "Bad" certificate error using this *exact* approach - an OpenSSL-generated certificate converted to DER - even after explicitly trusting it in UaExpert ([WAGO community, "Tech Note: 3S Runtime with OPC UA Server", post #9](https://www.wago.community/t/tech-note-3s-runtime-with-opc-ua-server/305/9)).

@@ -3,6 +3,8 @@
 # All writes, binaries and services are confined to a temporary fixture.
 set -eu
 bb=$(command -v busybox)
+OPENSSL=$(command -v openssl)
+export OPENSSL
 root=$(mktemp -d /tmp/test-install-tailscale.XXXXXX)
 trap 'rm -rf "$root"' EXIT
 export root
@@ -16,7 +18,7 @@ export PATH
 ash -n InstallTailscale.sh
 ash -n update_tailscale_certificates.sh
 sed -e "s|/var/log/|$root/|g" -e "s|/var/lib/|$root/var/lib/|g" \
-    -e "s|/etc/|$root/etc/|g" update_tailscale_certificates.sh > "$root/cert.sh"
+    -e "s|/var/run/|$root/var/run/|g" -e "s|/etc/|$root/etc/|g" update_tailscale_certificates.sh > "$root/cert.sh"
 sed -e "s|/etc/rc.d|$root/etc/rc.d|g" -e "s|/etc/init.d|$root/etc/init.d|g" \
     -e "s|/etc/systemd/system|$root/etc/systemd/system|g" \
     -e "s|/usr/bin/|$root/usr/bin/|g" -e "s|/usr/sbin/|$root/usr/sbin/|g" \
@@ -102,8 +104,10 @@ case "$1" in
   ip) echo 100.64.0.1 ;;
   set) [ "$2" = --accept-dns=false ] ;;
   cert)
-    echo certificate > "${2#--cert-file=}"
-    echo key > "${3#--key-file=}" ;;
+    [ "$4" = --min-validity=168h ] || exit 1
+    cp "$root/issue.crt" "${2#--cert-file=}" || exit 1
+    [ "$fault" != partial ] || exit 1
+    cp "$root/issue.key" "${3#--key-file=}" ;;
   *) exit 1 ;;
 esac
 CLI
@@ -217,22 +221,160 @@ cat > status.json <<'JSON'
 }
 JSON
 ash cert.sh --check-name | grep -q my-plc.tailnet.ts.net
-mkdir -p etc/lighttpd
+export TS_STATE_DIR="$root/home/tailscale-state"
+mkdir -p etc/lighttpd var/run
 cat > etc/init.d/lighttpd <<'SERVICE'
 #!/bin/sh
 echo "$1" >> "$root/lighttpd.calls"
+n=$(wc -l < "$root/lighttpd.calls")
+case "$fault:$n" in
+    restart:1|down:1|down:2) exit 1 ;;
+    stale:1) exit 0 ;;
+esac
+if [ -f "$root/etc/lighttpd/custom-cert.pem" ]; then
+    "$OPENSSL" x509 -in "$root/etc/lighttpd/custom-cert.pem" -out "$root/served"
+else
+    rm -f "$root/served"
+fi
 SERVICE
-rm -f bin/openssl
+# Use real OpenSSL for key, certificate and fingerprint checks. Only the
+# network handshake is simulated, independently from the active symlink.
+rm -f bin/openssl bin/sleep
 cat > bin/openssl <<'OPENSSL'
 #!/bin/sh
-[ "$1" = x509 ] && [ "$2" = -checkend ] && [ "$3" = 604800 ]
+if [ "$1" = s_client ]; then
+    [ "$3" = 127.0.0.1:443 ] && [ "$5" = my-plc.tailnet.ts.net ] || exit 1
+    cat "$root/served"
+else
+    exec "$OPENSSL" "$@"
+fi
 OPENSSL
-chmod 755 etc/init.d/lighttpd bin/openssl
-ash cert.sh >/dev/null
-ash cert.sh >/dev/null
-[ -s etc/lighttpd/custom-cert.pem ]
+printf '#!/bin/sh\nexit 0\n' > bin/sleep
+chmod 755 etc/init.d/lighttpd bin/openssl bin/sleep
+
+name=my-plc.tailnet.ts.net
+store="$TS_STATE_DIR/lighttpd"
+current="$store/current"
+web=etc/lighttpd/custom-cert.pem
+log=tailscale_cert_update.log
+issue() {
+    "$OPENSSL" req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+        -nodes -days "$1" -subj "/CN=$2" -addext "subjectAltName=DNS:$2" \
+        -keyout issue.key -out issue.crt 2>/dev/null
+}
+cert() { ash cert.sh "$@" >out 2>&1 || { cat out; exit 1; }; }
+certFail() {
+    rc=0
+    ash cert.sh "$@" >out 2>&1 || rc=$?
+    if [ "$rc" != 1 ]; then cat out; echo "Expected failure: $fault"; exit 1; fi
+}
+fault=none
+issue 60 "$name"
+certFail --check
+[ ! -d "$store" ]
+[ ! -e "$log" ]
+cert
+[ -s "$web" ]
 [ "$(grep -c '^cert ' calls)" -eq 1 ]
 [ "$(cat lighttpd.calls)" = reload ]
+cp "$log" log.before
+cert --check
+cmp log.before "$log"
+cert
+[ "$(cat lighttpd.calls)" = reload ]
+[ "$(grep -c '^cert ' calls)" -eq 1 ]
+echo "PASS first deployment, read-only check and unchanged daily run"
+
+old=$(readlink "$current")
+rm "$current/$name.key"
+certFail --check
+fault=partial
+certFail
+[ "$(readlink "$current")" = "$old" ]
+fault=none
+issue 60 "$name"
+cp issue.key saved.key
+cp "$old/$name.pem" issue.key
+certFail
+mv saved.key issue.key
+issue 60 wrong.tailnet.ts.net
+certFail
+issue 2 "$name"
+certFail
+[ "$(readlink "$current")" = "$old" ]
+[ "$(cat lighttpd.calls)" = reload ]
+issue 60 "$name"
+cert
+[ "$(readlink "$store/previous")" = "$old" ]
+cert --check
+echo "PASS missing key, partial issuance, wrong key, wrong DNS name and short lifetime"
+
+# Replace the current files with a matching, near-expiry test pair.
+issue 2 "$name"
+cp issue.key "$current/$name.key"
+cp issue.crt "$current/$name.crt"
+cat issue.crt issue.key > "$current/$name.pem"
+cp issue.crt served
+rc=0
+ash cert.sh --check >out 2>&1 || rc=$?
+[ "$rc" = 3 ]
+old=$(readlink "$current")
+issue 60 "$name"
+for fault in stale down; do
+    : > lighttpd.calls
+    certFail
+    [ "$(readlink "$current")" = "$old" ]
+    cmp served "$old/$name.crt"
+    [ ! -d var/run/tailscale-cert-update.lock ]
+    grep -q 'Restoring' out
+done
+fault=restart
+: > lighttpd.calls
+cert
+grep -q restart lighttpd.calls
+cert --check
+[ "$(readlink "$store/previous")" = "$old" ]
+[ "$(find "$store" -type d -name 'set.*' | wc -l)" -eq 2 ]
+echo "PASS due status, failed restart, stale TLS rollback and successful restart fallback"
+
+fault=none
+: > lighttpd.calls
+dd if=/dev/zero of="$log" bs=1024 count=65 2>/dev/null
+ln -sf "$root/missing" "etc/certificates/$name.crt"
+cert
+cert --check
+[ ! -s lighttpd.calls ]
+[ "$(wc -c < "$log")" -lt 65536 ]
+echo "PASS link repair and bounded log"
+
+# A first migration can replace a regular WAGO custom certificate. Simulate
+# an unsuccessful reload and check that both the file and links are restored.
+export TS_STATE_DIR="$root/home/other-state"
+mkdir -p "$TS_STATE_DIR" var/lib/tailscale/certs
+legacy=var/lib/tailscale/certs
+cp "$current/$name.crt" "$legacy/$name.crt"
+cp "$current/$name.key" "$legacy/$name.key"
+cp "$current/$name.pem" "$legacy/$name.pem"
+rm "$web"
+cp "$legacy/$name.pem" "$web"
+cp calls calls.before
+: > lighttpd.calls
+fault=down
+certFail
+[ ! -L "$web" ]
+cmp "$web" "$legacy/$name.pem"
+assert_link=$(readlink "etc/certificates/$name.crt")
+[ "$assert_link" = "$current/$name.crt" ]
+[ ! -e "$TS_STATE_DIR/lighttpd/current" ]
+fault=none
+cert
+cert --check
+cmp "$legacy/$name.pem" "$TS_STATE_DIR/lighttpd/custom-cert.pem.bak"
+[ "$(grep -c '^cert ' calls)" -eq "$(grep -c '^cert ' calls.before)" ]
+mkdir var/run/tailscale-cert-update.lock
+certFail
+[ -d var/run/tailscale-cert-update.lock ]
+echo "PASS legacy import, original file recovery, permanent backup and concurrent run guard"
 sed -i 's/my-plc/-invalid/' status.json
 if ash cert.sh --check-name >/dev/null 2>&1; then exit 1; fi
-echo "PASS certificate name, issuance and repeat check without Bash or jq"
+echo "PASS certificate name check without Bash or jq"
