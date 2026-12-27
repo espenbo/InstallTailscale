@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/bin/sh
 
 # The script, update_tailscale_certificates.sh, automates the process of updating Tailscale-issued certificates for a Tailscale-enabled device.
 # It dynamically retrieves the correct DNS name for the device, requests a new certificate, combines the certificate and private key into a .pem file,
@@ -31,13 +31,13 @@
 # /usr/local/bin/update_tailscale_certificates.sh
 # Set Up with Cron: Open the root user's crontab for editing:
 # crontab -e
-# Add the following line to schedule the script to run At 05:00 on every 14th day-of-month:   https://crontab.guru/#0_5_*/14_*_*
-#    0 5 */14 * * /usr/local/bin/update_tailscale_certificates.sh >> /var/log/tailscale_cert_update.log 2>&1
+# Check daily at 05:00 so a failed run can be retried before expiry.
+#    0 5 * * * /bin/sh /usr/local/bin/update_tailscale_certificates.sh
 # Check Logs: Monitor the log file to ensure the script runs as expected:
 # tail -f /var/log/tailscale_cert_update.log
 
 # Exit on any error
-set -eo pipefail
+set -e
 umask 077
 LOG_FILE="/var/log/tailscale_cert_update.log"
 case "$#:$1" in
@@ -47,7 +47,6 @@ esac
 
 # Only read the local node. Never guess by matching hostnames against peers.
 status=$(tailscale status --json)
-trap 'echo "Cannot determine local Tailscale name. Check login and JSON format." >&2' ERR
 if command -v jq >/dev/null 2>&1; then
     name=$(printf '%s\n' "$status" | jq -er '
         select(.BackendState == "Running") | .Self.DNSName |
@@ -60,12 +59,17 @@ else
         /^[[:space:]]+[}],?$/ {inside=0}
         inside && /^[[:space:]]+"DNSName": "[a-zA-Z0-9.-]+",?$/ {dns=$4; count++}
         END {if (running!=1 || blocks!=1 || count!=1) exit 1; print dns}')
-fi
-trap - ERR
+fi || {
+    echo "Cannot determine local Tailscale name. Check login and JSON format." >&2
+    exit 1
+}
 unset status
 TAILSCALE_DNSNAME=${name%.}
 label='[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?'
-if ! [[ $TAILSCALE_DNSNAME =~ ^$label[.]$label[.]ts[.]net$ ]]; then
+case "$TAILSCALE_DNSNAME" in
+    *[!a-z0-9.-]*) echo "Invalid local Tailscale DNS name" >&2; exit 1 ;;
+esac
+if ! printf '%s\n' "$TAILSCALE_DNSNAME" | grep -Eq "^${label}[.]${label}[.]ts[.]net$"; then
     echo "Invalid local Tailscale DNS name" >&2
     exit 1
 fi
@@ -100,7 +104,7 @@ if [ -f "$CERT_FILE" ]; then
     # exactly "valid" and renewal fires on every run regardless of expiry.
     EXPIRATION_SECONDS_LEFT=$(openssl x509 -checkend $((7 * 86400)) -noout -in "$CERT_FILE" >/dev/null 2>&1 && echo "valid" || echo "expired")
 
-    if [ "$EXPIRATION_SECONDS_LEFT" == "valid" ]; then
+    if [ "$EXPIRATION_SECONDS_LEFT" = "valid" ]; then
         echo "Certificate is still valid for more than 7 days, skipping renewal." | tee -a "$LOG_FILE"
     else
         echo "Certificate expires soon or is expired, renewing..." | tee -a "$LOG_FILE"
@@ -186,7 +190,7 @@ ls -l "$CERT_KEY_DIR/$TAILSCALE_DNSNAME.pem" | tee -a "$LOG_FILE"
 
 # Reload lighttpd only if the certificate content or the custom-cert.pem
 # symlink target actually changed this run - a no-op run (the common case on
-# a 14-day cron cycle) shouldn't restart the web server for nothing.
+# a daily cron cycle) shouldn't restart the web server for nothing.
 if [ "$CERT_CHANGED" = true ]; then
     echo "Reloading lighttpd server..." | tee -a "$LOG_FILE"
     if ! /etc/init.d/lighttpd reload; then

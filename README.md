@@ -14,22 +14,25 @@ The script now detects WAGO controllers automatically (`/etc/config-tools`, `/et
 - installs the binaries in `/home/tailscale-bin` and symlinks them from `/usr/sbin/tailscale` and `/usr/bin/tailscaled`
 - keeps state **and** local log files in `/home/tailscale-state` (`--statedir`, `TS_LOGS_DIR`)
 - migrates an existing `/var/lib/tailscale` state to `/home/tailscale-state` and deletes the old log files there
-- runs tailscaled with `nice -n 10`, so the control runtime gets the CPU first on single-core PLCs
+- runs tailscaled with `nice -n 10` when available and logs a warning if the applet is missing
 - writes tailscaled's own output to `/home/tailscale-state/tailscaled.out` for troubleshooting
 - writes an init script that waits for `/home` before starting and deletes local log files over 5 MB at start-up
 - warns if `/etc/resolv.conf` is missing or empty
+
+In home mode on WAGO, the binary and state directories must be on persistent storage outside the root filesystem. If the mount is missing, the installer stops. Check with `df -kP / /home` before maintenance.
 
 Tailscale still manages DNS (MagicDNS) by default. Use `--no-accept-dns` to leave DNS to WBM.
 
 Run it on the PLC:
 
-```bash
-bash /home/InstallTailscale.sh
+```sh
+/bin/sh /home/InstallTailscale.sh
 ```
 
 Check afterwards:
 
-```bash
+```sh
+/bin/sh /home/InstallTailscale.sh --check-health
 df -h /                          # root filesystem should keep plenty of free space
 tailscale status                 # node connected
 ps | grep [t]ailscaled           # --statedir=/home/tailscale-state
@@ -37,12 +40,18 @@ ls -la /etc/rc.d/S99_tailscale   # autostart link -> /etc/init.d/tailscale
 cat /etc/resolv.conf             # nameserver 100.100.100.100 when MagicDNS is on
 ```
 
+The standalone health check reads the local daemon without installing software, changing firewall rules, restarting services or replacing the installer log. Exit code `0` means Tailscale reported no warnings, `3` means it reported warnings and `1` means the status check failed.
+
+On a PFC300 running WAGO kernel `6.6.151-rt78-w05.17.02`, both `CONFIG_NETFILTER_XT_CONNMARK` and `CONFIG_NF_CONNTRACK_MARK` were disabled. Tailscale reported a CONNMARK warning even with an active direct connection. The installer reports this limitation and leaves the firewall configuration alone.
+
 ## Features
 
 - **Version-aware updates.** Compares the installed version with the latest available one and only updates when needed. When the version is already current, it still checks the init script and, on WAGO, moves an installation on the root filesystem to `/home`.
-- **Two install paths.** amd64 uses Tailscale's official per-distro install commands (apt/yum/zypper/...), read live from the stable package page. arm, arm64 and 386 download Tailscale's static binaries and install them with an init.d service, for systems without systemd (e.g. embedded/WAGO targets).
+- **Two install paths.** WAGO, arm, arm64 and 386 use static binaries. Other amd64 hosts default to interactive distro commands from the stable package page. Explicit `--inplace` or `--install-to-home` selects static binaries on amd64 too. Use the same mode on subsequent runs.
+- **SHA256 verification.** Every static archive must match the [official checksum](https://pkgs.tailscale.com/stable/) before extraction. Missing or invalid checksums abort the installation. Both downloads use verified HTTPS and trust the same server.
+- **Systemd support.** Static installs create a base unit if needed and manage `/etc/systemd/system/tailscaled.service.d/10-install-tailscale.conf`. The override sets mount dependencies, state and log paths, priority and the daemon command. It uses `PORT` and `FLAGS` from `/etc/default/tailscaled`. Review local customizations to `ExecStart` and `ExecStopPost` before switching to static binaries.
 - **Safe atomic upgrades.** Existing binaries are never removed before the new ones are downloaded, extracted and verified to run. They are only ever replaced by an atomic rename.
-- **Space checks before anything changes.** Every check runs first, and the script aborts with "Nothing has been changed" if one fails. A deleted binary is never counted as freed space, because a running tailscaled keeps it allocated until it exits.
+- **Space checks.** Static installs check available space before replacing binaries or migrating state. A running daemon may keep a deleted binary allocated until it exits.
 - **Free space left after the install.** An in-place install is refused if it would leave less than 50 MB or 20 % free on the target filesystem.
 - **Never staged on a RAM disk.** Downloads and extraction are never placed on tmpfs/ramfs, which would use the PLC's memory.
 - **Install to `/home`.** With `--install-to-home [DIR]` (default on WAGO) the binaries go to DIR and `/usr/sbin/tailscale` and `/usr/bin/tailscaled` become symlinks. The script checks that DIR is persistent and not mounted `noexec` before switching. Later runs detect the symlinks and keep updating DIR.
@@ -50,35 +59,46 @@ cat /etc/resolv.conf             # nameserver 100.100.100.100 when MagicDNS is o
 - **Init script kept up to date.** An existing `/etc/init.d/tailscale` that differs from the current version is backed up to `.bak` and replaced. Autostart uses `/etc/rc.d/S99_tailscale` (WAGO) or `update-rc.d`.
 - **Restart before login.** tailscaled is restarted first, optionally detached so the restart survives the SSH-over-Tailscale session it may interrupt. The script waits for the restart to finish, tells the states *running*, *logged out* and *stopped* apart, and offers `tailscale up` when the node is not connected.
 - **BusyBox-compatible.** Avoids GNU-only flags (e.g. `wc -c` instead of `stat -c%s`, plain sed/awk instead of `grep -P`).
-- **Clock check.** Stops with a clear message, after trying NTP, if the system clock is older than `MIN_PLAUSIBLE_DATE` - otherwise TLS fails with a confusing curl error.
-- **Log file.** The installation steps are written to `output.txt`.
+- **Clock check.** A date before 2024 UTC or more than a day before the script modification time triggers an NTP attempt. The fixed lower bound also catches a freshly copied script on a controller with an unset clock. TLS certificate validation remains enabled.
+- **Log file.** The latest installer status messages go to `install-tailscale.log` next to the script. If that directory is read-only, the installer prints the path of a private log in `/tmp`.
 
 ## Usage
 
-```bash
-sudo ./InstallTailscale.sh [options]
+```sh
+/bin/sh ./InstallTailscale.sh [options]
 ```
 
 | Option | Effect |
 |---|---|
-| `--install-to-home [DIR]` | (arm/arm64/386) Install the binaries in DIR (default `/home/tailscale-bin`) and symlink them from `/usr`. State and logs go to the state directory. **Default on WAGO.** |
+| `--install-to-home [DIR]` | Install the binaries in DIR (default `/home/tailscale-bin`) and symlink them from `/usr`. State and logs go to the state directory. **Default on WAGO.** |
 | `--inplace` | Install into `/usr/sbin` and `/usr/bin`, also on WAGO. Refused if it leaves less than 50 MB / 20 % free. |
-| `--state-dir DIR` | State and log directory in home mode (default `/home/tailscale-state`). |
+| `--state-dir DIR` | Dedicated, absolute state and log directory in home mode (default `/home/tailscale-state`). The installer sets mode 0700. |
+| `--yes`, `-y` | Approve updates and a detached restart when needed. Equivalent to `TS_YES=1`. Skips interactive login. |
+| `--non-interactive` | Never read stdin. Without `--yes`, an available update requires approval and exits with an error. Restarts are deferred. |
+| `--no-restart` | Leave the current service running or stopped. Defer login and DNS changes. |
+| `--check-health` | Run the standalone health check. Use this option by itself. |
 | `--no-accept-dns` | Do not let Tailscale manage `/etc/resolv.conf` (MagicDNS); leave DNS to the system (WBM on WAGO). |
 | `--no-logs` | Pass `--no-logs-no-support` to tailscaled. Only if your tailnet does not require logging - otherwise the node connects and is stopped a second later. |
 | `-h`, `--help` | Show the help text. |
 
-Examples:
+Run as root. For unattended amd64 installs outside WAGO, explicitly select the static install mode. The installer requires interactive approval for distro shell commands. Use absolute paths without spaces or shell metacharacters for custom directories.
 
-```bash
-sudo ./InstallTailscale.sh                                  # auto-detect; on WAGO installs to /home
-sudo ./InstallTailscale.sh --install-to-home /home/ts       # binaries in a directory of your choice
-sudo ./InstallTailscale.sh --no-accept-dns                  # keep DNS from WBM
+```sh
+/bin/sh ./InstallTailscale.sh                           # auto-detect
+/bin/sh ./InstallTailscale.sh --yes --no-restart        # WAGO maintenance window
+/bin/sh ./InstallTailscale.sh --yes --install-to-home   # unattended static install
+/bin/sh ./InstallTailscale.sh --install-to-home /home/ts  # custom binary directory
+/bin/sh ./InstallTailscale.sh --no-accept-dns             # keep DNS from WBM
 ```
+
+An unattended install never runs `tailscale up`. A responsive daemon may still need login. Check `tailscale status` and run `tailscale up` or `tailscale up --accept-dns=false` separately. After `--no-restart`, restart with `/etc/init.d/tailscale restart` or `systemctl restart tailscaled` when safe. A restart can disconnect SSH over Tailscale.
 
 ## Dependencies
 
-- `curl` - fetching the package page and binaries
+- BusyBox `ash` as `/bin/sh` and common applets including `mktemp`, `cmp`, `pidof`, `sort` and `cut`
+- `curl` with HTTPS and trusted CA certificates
+- `sha256sum` or `openssl` for static downloads
+- Optional `ntpclient` and `timeout` for bounded clock synchronization
 - `tar` - extracting the archives
 - `sed`, `awk` - parsing the download page
 - `wc`, `df` - portable size and free-space checks
@@ -89,19 +109,20 @@ sudo ./InstallTailscale.sh --no-accept-dns                  # keep DNS from WBM
 | Function | Purpose |
 |---|---|
 | `requireRoot` | Exits if not run as root. |
-| `prettyBox` | Coloured status lines (CURRENT, COMPLETE, FAILED). |
+| `prettyBox` | Writes status messages to stderr and the installer log. |
 | `checkSystemClock` | Checks the clock and tries NTP if it looks wrong. |
 | `detectWago`, `applyWagoDefaults` | Detect a WAGO controller and apply the WAGO defaults unless overridden. |
 | `detectplatform`, `detectarchitecture`, `loadOsRelease` | Detect OS, CPU architecture and distro. |
-| `installStaticBinaries` | The arm/arm64/386 path: version check, download, preflight, install, service configuration. |
-| `downloadAndStageBinaries` | Downloads and extracts the tarball and verifies that both binaries run. |
+| `installStaticBinaries` | Checks versions, stages and installs binaries, and configures the service. |
+| `downloadAndStageBinaries`, `verifyDownloadChecksum` | Verify the archive before extraction and test both executables. |
 | `preflightInPlace`, `preflightHome` | All space and filesystem checks, before anything is changed. |
 | `installBinaries` | Backs up and installs the binaries (atomic rename, or into `/home` with symlinks). |
 | `migrateStateDir` | Copies an old `/var/lib/tailscale` state to the new state directory and deletes old log files. |
 | `writeInitdScript`, `ensureAutostart` | Writes or updates `/etc/init.d/tailscale` and enables it at boot. |
 | `promptRestartTailscaled` | Restarts tailscaled, optionally detached, and waits for it. |
 | `daemonState`, `waitForDaemon` | Report whether tailscaled is running, logged out, stopped or not answering. |
-| `enforceDnsPolicy` | Applies `--no-accept-dns` and warns if `/etc/resolv.conf` is missing. |
+| `checkTailscaleHealth` | Report Tailscale health warnings in the terminal and installation log without listing peers. Warnings alone do not fail an installation. With `--no-restart`, the check inspects the daemon currently running. |
+| `enforceDnsPolicy`, `checkResolver` | Apply the DNS preference via the CLI and warn about a missing resolver configuration. |
 | `Install_From_Tailscale_Script` | Looks up and runs Tailscale's official per-distro install commands (amd64). |
 
 ## Configuration
@@ -111,13 +132,11 @@ Variables at the top of the script:
 | Variable | Default | Meaning |
 |---|---|---|
 | `URL` | `https://pkgs.tailscale.com/stable/` | Download source. |
-| `LOGFILE` | `output.txt` | Log file. |
 | `MIN_REQUIRED_SPACE_MB` | 200 | Free space needed on the filesystem used for download, extraction and backups. |
 | `HOME_INSTALL_DIR` | `/home/tailscale-bin` | Binary directory in home mode. |
 | `HOME_STATE_DIR` | `/home/tailscale-state` | State and log directory in home mode. |
 | `ROOT_MIN_FREE_AFTER_MB` / `_PCT` | 50 / 20 | Minimum free space left after an in-place install. |
 | `MAX_LOGFILE_KB` | 5120 | Local log files larger than this are deleted when tailscaled starts. |
-| `MIN_PLAUSIBLE_DATE` | 2026-12-01 | The clock must be later than this. Move it forward now and then, but keep it in the past. |
 
 ## System requirements
 
@@ -125,17 +144,20 @@ Variables at the top of the script:
 - amd64, 386, arm64 or arm (armv6l/armv7l).
 - Root privileges.
 
+## Local regression tests
+
+Run `busybox ash tests/busybox.sh` from the repository root. The suite uses temporary files, a local test archive and simulated services. It runs without root or network access.
+
 ## Known issues
 
 - If no filesystem has room for a safe install, the script stops with a clear error and changes nothing.
-- The generated init script assumes a POSIX `/bin/sh` with `pidof` and `kill -0`; verified on WAGO PTXdist/BusyBox.
-- On systemd systems in home mode, `--statedir` and `TS_LOGS_DIR` must be set in the tailscaled unit by hand; the script prints a reminder.
+- The generated init script requires `pidof` and `kill -0`. BusyBox applets vary by firmware.
 - **Do not use `--no-logs-no-support` on a tailnet that requires logging.** `tailscale up` returns without an error, the node reaches *Running* and is switched to *Stopped* a second later (`tailscale status`: "Tailscale is stopped"). `tailscale login` shows the real cause: "tailnet requires logging to be enabled". Earlier versions of this script set the flag on WAGO by default.
 - A copied state was not always accepted after moving to `/home`: on one PFC100 the node came up logged out and had to be logged in again.
 
 # update_tailscale_certificates.sh
 
-`update_tailscale_certificates.sh` automates renewing and installing a Tailscale-issued HTTPS certificate for a WAGO PLC's `lighttpd` web management interface. It detects the device's Tailscale DNS name, renews the certificate only when it's actually close to expiry, and points `lighttpd` at it - restarting the web server only when something actually changed. **Verified working end-to-end on a real PFC300** (WAGO 750-8302), including confirming in a browser that the correct certificate (not WAGO's factory default) is served.
+`update_tailscale_certificates.sh` automates renewing and installing a Tailscale-issued HTTPS certificate for a WAGO PLC's `lighttpd` web management interface. It detects the device's Tailscale DNS name, renews the certificate only when it's actually close to expiry, and points `lighttpd` at it - restarting the web server only when something actually changed. **The previous version was verified end-to-end on a real PFC300** (WAGO 750-8302), including confirming in a browser that the correct certificate (not WAGO's factory default) is served.
 
 ---
 
@@ -168,18 +190,22 @@ Variables at the top of the script:
 
 ### How to Set It Up
 
-#### 1. **Save the Script**
-Save the script to `/usr/local/bin/update_tailscale_certificates.sh`:
-```bash
-sudo nano /usr/local/bin/update_tailscale_certificates.sh
+Save the script as `/usr/local/bin/update_tailscale_certificates.sh` and check the local node name before enabling cron.
+
+```sh
+/bin/sh /usr/local/bin/update_tailscale_certificates.sh --check-name
 ```
-##### Add the following line to schedule the script to run At 05:00 on every 14th day-of-month:   https://crontab.guru/#0_5_*/14_*_*
-```bash
-    0 5 */14 * * /usr/local/bin/update_tailscale_certificates.sh >> /var/log/tailscale_cert_update.log 2>&1
+
+Use the following entry in the root crontab. The daily check at 05:00 allows retries during the seven-day renewal window. The script writes its own status log.
+
+```cron
+0 5 * * * /bin/sh /usr/local/bin/update_tailscale_certificates.sh
 ```
-##### Check Logs: Monitor the log file to ensure the script runs as expected:
-```bash
-    tail -f /var/log/tailscale_cert_update.log
+
+Check the status log after the first run.
+
+```sh
+tail -f /var/log/tailscale_cert_update.log
 ```
 
 ---
