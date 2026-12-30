@@ -3,13 +3,29 @@
 Script for automatically finding and installing the right Tailscale package for the current system, and safely updating it later.
 It detects the platform, architecture and distro, installs Tailscale with the method that fits, and updates an existing installation when a newer version is available.
 
-## WAGO controllers (PFC, CC100, Touch Panel)
+Start with a read-only overview of the machine:
+
+```sh
+/bin/sh ./InstallTailscale.sh --check
+```
+
+| Machine | Detected by | Method |
+|---|---|---|
+| WAGO PLC (PFC, CC100, Touch Panel) | ARM CPU and `/etc/config-tools` or `/usr/bin/codesys3` | Static binaries in `/home` |
+| WAGO Edge Computer | Handled as ordinary Debian | Tailscale's apt repository |
+| amd64 Debian, Ubuntu and derivatives | `ID` or `ID_LIKE` in `/etc/os-release` | Tailscale's apt repository |
+| Other amd64 distros | | Official distro commands, after confirmation |
+| Other arm, arm64 and 386 machines | | Static binaries in `/usr` |
+
+An existing static installation keeps its method, so the script never mixes it with the apt package.
+
+## WAGO PLCs (PFC, CC100, Touch Panel)
 
 **Use the defaults - they keep Tailscale off the small root filesystem.**
 
 In December 2026 a WAGO PFC100 G2 hung completely: the CODESYS KBus watchdog tripped and WBM, SSH and OPC UA stopped responding until the power was cycled. The cause was a full root filesystem (`/` is only 274 MB). Tailscale had put 70 MB of binaries in `/usr` and 28 MB of `tailscaled.log*.txt` in `/var/lib/tailscale`. With no space left, tailscaled could not rewrite `/etc/resolv.conf` and left it missing, so DNS stopped working as well.
 
-The script now detects WAGO controllers automatically (`/etc/config-tools`, `/etc/os-release` or `/usr/bin/codesys3`) and then by default:
+The script detects WAGO PLCs automatically (ARM CPU and `/etc/config-tools` or `/usr/bin/codesys3`) and then by default:
 
 - installs the binaries in `/home/tailscale-bin` and symlinks them from `/usr/sbin/tailscale` and `/usr/bin/tailscaled`
 - keeps state **and** local log files in `/home/tailscale-state` (`--statedir`, `TS_LOGS_DIR`)
@@ -40,7 +56,7 @@ ls -la /etc/rc.d/S99_tailscale   # autostart link -> /etc/init.d/tailscale
 cat /etc/resolv.conf             # nameserver 100.100.100.100 when MagicDNS is on
 ```
 
-The standalone health check reads the local daemon without installing software, changing firewall rules, restarting services or replacing the installer log. Exit code `0` means Tailscale reported no warnings, `3` means it reported warnings and `1` means the status check failed.
+The standalone health check reads the local daemon without installing software, changing firewall rules, restarting services or replacing the installer log. It also warns if Tailscale SSH (`RunSSH`) is on or cannot be read. Exit code `0` means no warnings, `3` means there were warnings and `1` means the status check failed.
 
 ### PFC300 field test · 27 December 2026
 
@@ -55,7 +71,9 @@ Tailscale was already current, so this test did not exercise archive verificatio
 ## Features
 
 - **Version-aware updates.** Compares the installed version with the latest available one and only updates when needed. When the version is already current, it still checks the init script and, on WAGO, moves an installation on the root filesystem to `/home`.
-- **Two install paths.** WAGO, arm, arm64 and 386 use static binaries. Other amd64 hosts default to interactive distro commands from the stable package page. Explicit `--inplace` or `--install-to-home` selects static binaries on amd64 too. Use the same mode on subsequent runs.
+- **Install paths.** See the table at the top. Explicit `--inplace` or `--install-to-home` selects static binaries on amd64 too. Use the same mode on subsequent runs.
+- **apt repository on Debian and Ubuntu.** The script downloads `<codename>.noarmor.gpg` to `/usr/share/keyrings/tailscale-archive-keyring.gpg` and `<codename>.tailscale-keyring.list` to `/etc/apt/sources.list.d/tailscale.list`, checks both before putting them in place, and runs `apt-get install tailscale`. It runs without prompts, keeps local configuration files and does not let `needrestart` restart other services. apt verifies the package signature. The package itself starts or restarts tailscaled.
+- **Tailscale SSH is never used.** Every login passes `--ssh=false`, and the script runs `tailscale set --ssh=false` on a node that is logged in. Make sure ordinary SSH works before running it on a node reached through Tailscale SSH.
 - **SHA256 verification.** Every static archive must match the [official checksum](https://pkgs.tailscale.com/stable/) before extraction. Missing or invalid checksums abort the installation. Both downloads use verified HTTPS and trust the same server.
 - **Systemd support.** Static installs create a base unit if needed and manage `/etc/systemd/system/tailscaled.service.d/10-install-tailscale.conf`. The override sets mount dependencies, state and log paths, priority and the daemon command. It uses `PORT` and `FLAGS` from `/etc/default/tailscaled`. Review local customizations to `ExecStart` and `ExecStopPost` before switching to static binaries.
 - **Safe atomic upgrades.** Existing binaries are never removed before the new ones are downloaded, extracted and verified to run. They are only ever replaced by an atomic rename.
@@ -78,18 +96,22 @@ Tailscale was already current, so this test did not exercise archive verificatio
 
 | Option | Effect |
 |---|---|
-| `--install-to-home [DIR]` | Install the binaries in DIR (default `/home/tailscale-bin`) and symlink them from `/usr`. State and logs go to the state directory. **Default on WAGO.** |
+| `--install-to-home [DIR]` | Install the binaries in DIR (default `/home/tailscale-bin`) and symlink them from `/usr`. State and logs go to the state directory. **Default on WAGO PLCs.** |
 | `--inplace` | Install into `/usr/sbin` and `/usr/bin`, also on WAGO. Refused if it leaves less than 50 MB / 20 % free. |
 | `--state-dir DIR` | Dedicated, absolute state and log directory in home mode (default `/home/tailscale-state`). The installer sets mode 0700. |
-| `--yes`, `-y` | Approve updates and a detached restart when needed. Equivalent to `TS_YES=1`. Skips interactive login. |
+| `--yes`, `-y` | Approve updates and a detached restart when needed. Equivalent to `TS_YES=1`. Never starts an interactive login. |
 | `--non-interactive` | Never read stdin. Without `--yes`, an available update requires approval and exits with an error. Restarts are deferred. |
-| `--no-restart` | Leave the current service running or stopped. Defer login and DNS changes. |
+| `--no-restart` | Leave the current service running or stopped. Defer login, DNS and SSH changes. Static installs only, because the apt package always restarts tailscaled. |
+| `--hostname NAME` | Tailscale machine name. Also applied if the node is already logged in. |
+| `--advertise-tags TAGS` | Tags to request at login, for example `tag:a,tag:b`. A node that is already logged in keeps its tags; change them in the admin console. |
+| `--auth-key-file FILE` | Log in with the auth key in FILE, also unattended. Takes precedence over `TS_AUTHKEY`. |
+| `--check` | Show what was detected (PLC/Edge/Debian), the install method, free space on `/`, where `/home` is mounted, the installed version and `RunSSH`. Changes nothing and does not need root, although `RunSSH` may do. Use this option by itself. |
 | `--check-health` | Run the standalone health check. Use this option by itself. |
 | `--no-accept-dns` | Do not let Tailscale manage `/etc/resolv.conf` (MagicDNS); leave DNS to the system (WBM on WAGO). |
 | `--no-logs` | Pass `--no-logs-no-support` to tailscaled. Only if your tailnet does not require logging - otherwise the node connects and is stopped a second later. |
 | `-h`, `--help` | Show the help text. |
 
-Run as root. For unattended amd64 installs outside WAGO, explicitly select the static install mode. The installer requires interactive approval for distro shell commands. Use absolute paths without spaces or shell metacharacters for custom directories.
+Run as root. Unattended installs work on WAGO PLCs, Debian and Ubuntu. On other amd64 distros, explicitly select the static install mode: the installer requires interactive approval for distro shell commands. Use absolute paths without spaces or shell metacharacters for custom directories.
 
 ```sh
 /bin/sh ./InstallTailscale.sh                           # auto-detect
@@ -99,11 +121,20 @@ Run as root. For unattended amd64 installs outside WAGO, explicitly select the s
 /bin/sh ./InstallTailscale.sh --no-accept-dns             # keep DNS from WBM
 ```
 
-An unattended install never runs `tailscale up`. A responsive daemon may still need login. Check `tailscale status` and run `tailscale up` or `tailscale up --accept-dns=false` separately. After `--no-restart`, restart with `/etc/init.d/tailscale restart` or `systemctl restart tailscaled` when safe. A restart can disconnect SSH over Tailscale.
+### Unattended login
+
+```sh
+/bin/sh ./InstallTailscale.sh --yes --hostname plc-01 --advertise-tags tag:a,tag:b --auth-key-file /root/ts.key
+```
+
+The key is read from the file or from the `TS_AUTHKEY` environment variable. It is never accepted as an argument, because arguments are visible in `ps`. The script removes `TS_AUTHKEY` from the environment of its child processes and hands the key to Tailscale through a temporary file with mode 0600, which it deletes after the login. Delete your own key file afterwards. The key and the tags are only used when the node is logged out.
+
+Without an auth key, an unattended install does not log in. Check `tailscale status` and run `tailscale up --ssh=false` separately, with `--accept-dns=false` to keep the system DNS. An unattended install never reconnects a node that was stopped with `tailscale down`. After `--no-restart`, restart with `/etc/init.d/tailscale restart` or `systemctl restart tailscaled` when safe. A restart can disconnect SSH over Tailscale.
 
 ## Dependencies
 
 - BusyBox `ash` as `/bin/sh` and common applets including `mktemp`, `cmp`, `pidof`, `sort` and `cut`
+- `apt-get` and `dpkg-query` on Debian and Ubuntu
 - `curl` with HTTPS and trusted CA certificates
 - `sha256sum` or `openssl` for static downloads
 - Optional `ntpclient` and `timeout` for bounded clock synchronization
@@ -119,7 +150,9 @@ An unattended install never runs `tailscale up`. A responsive daemon may still n
 | `requireRoot` | Exits if not run as root. |
 | `prettyBox` | Writes status messages to stderr and the installer log. |
 | `checkSystemClock` | Checks the clock and tries NTP if it looks wrong. |
-| `detectWago`, `applyWagoDefaults` | Detect a WAGO controller and apply the WAGO defaults unless overridden. |
+| `detectWago`, `applyWagoDefaults` | Detect a WAGO PLC and apply the WAGO defaults unless overridden. |
+| `installMethod` | Chooses static binaries, the apt repository or distro commands. |
+| `checkSystem` | Prints the `--check` overview. |
 | `detectplatform`, `detectarchitecture`, `loadOsRelease` | Detect OS, CPU architecture and distro. |
 | `installStaticBinaries` | Checks versions, stages and installs binaries, and configures the service. |
 | `downloadAndStageBinaries`, `verifyDownloadChecksum` | Verify the archive before extraction and test both executables. |
@@ -130,8 +163,11 @@ An unattended install never runs `tailscale up`. A responsive daemon may still n
 | `promptRestartTailscaled` | Restarts tailscaled, optionally detached, and waits for it. |
 | `daemonState`, `waitForDaemon` | Report whether tailscaled is running, logged out, stopped or not answering. |
 | `checkTailscaleHealth` | Report Tailscale health warnings in the terminal and installation log without listing peers. Warnings alone do not fail an installation. With `--no-restart`, the check inspects the daemon currently running. |
+| `loadAuthKey`, `loginNode` | Read the auth key and log in with the chosen options. |
+| `runSshState`, `enforceSshPolicy` | Read `RunSSH` and switch Tailscale SSH off. |
 | `enforceDnsPolicy`, `checkResolver` | Apply the DNS preference via the CLI and warn about a missing resolver configuration. |
-| `Install_From_Tailscale_Script` | Looks up and runs Tailscale's official per-distro install commands (amd64). |
+| `setupAptRepo`, `installFromAptRepo` | Configure Tailscale's apt repository and install or update the package. |
+| `Install_From_Tailscale_Script` | Looks up and runs Tailscale's official install commands on other amd64 distros, after confirmation. |
 
 ## Configuration
 
@@ -158,6 +194,7 @@ Run `busybox ash tests/busybox.sh` from the repository root. The suite uses temp
 
 ## Known issues
 
+- A WAGO Edge Computer where an earlier version of this script installed static binaries in `/home` keeps that installation. `--check` shows the method in use.
 - If no filesystem has room for a safe install, the script stops with a clear error and changes nothing.
 - The generated init script requires `pidof` and `kill -0`. BusyBox applets vary by firmware.
 - **Do not use `--no-logs-no-support` on a tailnet that requires logging.** `tailscale up` returns without an error, the node reaches *Running* and is switched to *Stopped* a second later (`tailscale status`: "Tailscale is stopped"). `tailscale login` shows the real cause: "tailnet requires logging to be enabled". Earlier versions of this script set the flag on WAGO by default.

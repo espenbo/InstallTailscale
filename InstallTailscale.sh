@@ -3,10 +3,13 @@
 # InstallTailscale.sh - install or update Tailscale from pkgs.tailscale.com
 #
 # Supported paths:
-#   non-WAGO amd64   -> official per-distro install script (apt/yum/zypper/...)
-#   WAGO and other supported CPUs -> static binaries + init.d or systemd
+#   amd64 Debian/Ubuntu (incl. WAGO Edge Computer) -> Tailscale's apt repository
+#   other amd64 distros -> official per-distro commands, after confirmation
+#   WAGO PLC and other supported CPUs -> static binaries + init.d or systemd
 #
-# WAGO PFC/CC100/TP (detected automatically):
+# Tailscale SSH is never used: it is switched off after every login.
+#
+# WAGO PLC - PFC/CC100/TP (detected automatically):
 #   The root filesystem is tiny (~274MB on a PFC100 G2, ~60MB free from the
 #   factory). In Dec 2026 a PFC100 hung completely - CODESYS KBus watchdog,
 #   WBM, SSH and OPC UA all dead - because Tailscale filled "/": binaries 70MB
@@ -76,6 +79,14 @@ NO_RESTART=false
 HOME_DIR_FORCED=false
 SERVICE_CHANGED=false
 STAGING=""
+APT_KEYRING="/usr/share/keyrings/tailscale-archive-keyring.gpg"
+APT_LIST="/etc/apt/sources.list.d/tailscale.list"
+# Login options. The key is only ever passed on through a private file.
+LOGIN_HOSTNAME=""
+LOGIN_TAGS=""
+AUTH_KEY_FILE=""
+AUTH_KEY=""
+AUTH_KEY_TMP=""
 NTP_SERVERS="pool.ntp.org time.google.com time.cloudflare.com"
 
 # Keep one run's status messages. Open a private file before publishing it
@@ -177,19 +188,28 @@ checkSystemClock() {
   return 1
 }
 
-# True on WAGO controllers (PFC100/200, CC100, Touch Panel 600 ...).
+# True on WAGO PLCs (PFC100/200/300, CC100, Touch Panel 600 ...), which are all
+# ARM. A WAGO Edge Computer also says "wago" in /etc/os-release, but it is an
+# ordinary amd64 Debian machine and must not get the PLC defaults.
+# Requires detectarchitecture to have run.
 detectWago() {
-  if [ -d /etc/config-tools ] || grep -qi wago /etc/os-release 2>/dev/null \
-     || [ -x /usr/bin/codesys3 ]; then
+  case "$OS_type" in arm|arm64) ;; *) return 0 ;; esac
+  if [ -d /etc/config-tools ] || [ -x /usr/bin/codesys3 ]; then
     IS_WAGO=true
   fi
+}
+
+# Only used to describe the machine in --check.
+isWagoEdge() {
+  [ "$OS_type" = amd64 ] &&
+    grep -qi wago /etc/os-release /sys/class/dmi/id/sys_vendor 2>/dev/null
 }
 
 # Applies the WAGO defaults unless the user overrode them on the command line.
 applyWagoDefaults() {
   $IS_WAGO || return 0
   $INSTALL_MODE_FORCED || INSTALL_MODE="home"
-  prettyBox CURRENT "WAGO controller detected. Installation mode: $INSTALL_MODE"
+  prettyBox CURRENT "WAGO PLC detected. Installation mode: $INSTALL_MODE"
   # --no-logs-no-support is NOT a WAGO default: a tailnet that requires
   # logging stops the node right after it connects (Running -> Stopped,
   # "tailnet requires logging to be enabled"). Local logs live in /home.
@@ -252,14 +272,19 @@ detectarchitecture() {
   esac
 }
 
+# Prints the value of $1 in /etc/os-release.
+osReleaseValue() {
+  awk -F= -v key="$1" '$1==key {print $2; exit}' /etc/os-release 2>/dev/null | tr -d "\"'"
+}
+
 loadOsRelease() {
   if [ -r /etc/os-release ]; then
-    OS_ID=$(awk -F= '/^ID=/{print $2}' /etc/os-release | tr -d '"')
-    OS_NAME=$(awk -F= '/^PRETTY_NAME=/{print $2}' /etc/os-release | tr -d '"')
-    VERSION_ID=$(awk -F= '/^VERSION_ID=/{print $2}' /etc/os-release | tr -d '"')
-    VERSION_CODENAME=$(awk -F= '/^VERSION_CODENAME=/{print $2}' /etc/os-release | tr -d '"')
+    OS_ID=$(osReleaseValue ID)
+    OS_NAME=$(osReleaseValue PRETTY_NAME)
+    VERSION_ID=$(osReleaseValue VERSION_ID)
+    VERSION_CODENAME=$(osReleaseValue VERSION_CODENAME)
   fi
-  [ -z "$VERSION_CODENAME" ] && VERSION_CODENAME="N/A"
+  [ -n "$VERSION_CODENAME" ] || VERSION_CODENAME="N/A"
 }
 
 showInstallSummary() {
@@ -1235,7 +1260,111 @@ installStaticBinaries() {
   configureService
 }
 
-# --- amd64 / package-manager install path -------------------------------
+# --- Debian/Ubuntu: Tailscale's apt repository ---------------------------
+
+# Prints "<id>/<codename>" as used on pkgs.tailscale.com. Fails if this is not
+# Debian, Ubuntu or a derivative that declares one of them in ID_LIKE.
+aptRepoPath() {
+  local id="$OS_ID" codename="$VERSION_CODENAME"
+  case "$id" in
+    debian|ubuntu) ;;
+    *)
+      case " $(osReleaseValue ID_LIKE) " in
+        *' ubuntu '*) id=ubuntu; codename=$(osReleaseValue UBUNTU_CODENAME) ;;
+        *' debian '*) id=debian ;;
+        *) return 1 ;;
+      esac ;;
+  esac
+  printf '%s/%s\n' "$id" "$codename"
+}
+
+debPackageInstalled() {
+  dpkg-query -W -f='${Status}' tailscale 2>/dev/null | grep -q 'ok installed'
+}
+
+# Prints how this machine is installed or updated: static, apt or distro.
+# An existing static install keeps its method: the package puts tailscaled in
+# /usr/sbin, and mixing the two leaves the service on the old binary.
+installMethod() {
+  if [ "$OS_type" != amd64 ] || $IS_WAGO || $INSTALL_MODE_FORCED ||
+     existingHomeInstallDir "$TS_CLI" "$TS_DAEMON" >/dev/null; then
+    echo static
+  elif aptRepoPath >/dev/null; then
+    if [ -x "$TS_DAEMON" ] && ! debPackageInstalled; then echo static; else echo apt; fi
+  else
+    echo distro
+  fi
+}
+
+# Moves $1 to $2 unless $2 already has the same content. apt reads both files
+# as the unprivileged _apt user, so they must be world-readable.
+publishAptFile() {
+  if cmp -s "$1" "$2"; then
+    rm -f "$1"
+    chmod 644 "$2"
+  else
+    chmod 644 "$1" && mv -f "$1" "$2"
+  fi
+}
+
+# Downloads and checks both files before either is put in place.
+setupAptRepo() {
+  local repo="$1" key list entry
+  mkdir -p "$(dirname "$APT_KEYRING")" "$(dirname "$APT_LIST")" || return 1
+  key=$(mktemp "$(dirname "$APT_KEYRING")/.tailscale.XXXXXX") || return 1
+  list=$(mktemp "$(dirname "$APT_LIST")/.tailscale.XXXXXX") || { rm -f "$key"; return 1; }
+  entry="deb [signed-by=$APT_KEYRING] ${URL}${repo%/*} ${repo#*/} main"
+  if ! fetch -o "$key" "${URL}${repo}.noarmor.gpg" ||
+     ! fetch -o "$list" "${URL}${repo}.tailscale-keyring.list"; then
+    prettyBox FAILED "Could not fetch the Tailscale apt repository for $repo. Nothing has been changed."
+  elif [ ! -s "$key" ] || [ "$(grep -Ev '^[[:space:]]*(#|$)' "$list")" != "$entry" ]; then
+    prettyBox FAILED "Unexpected content in the Tailscale apt repository files for $repo. Nothing has been changed."
+  elif publishAptFile "$key" "$APT_KEYRING" && publishAptFile "$list" "$APT_LIST"; then
+    prettyBox COMPLETE "Tailscale apt repository configured: $APT_LIST ($repo)"
+    return 0
+  fi
+  rm -f "$key" "$list"
+  return 1
+}
+
+aptGet() {
+  # Keep local configuration files, and never let needrestart restart other
+  # services (Ignition, for example) as a side effect.
+  DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l apt-get -y \
+    -o DPkg::Lock::Timeout=120 \
+    -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold "$@" </dev/null
+}
+
+installFromAptRepo() {
+  local repo current="" candidate
+  repo=$(aptRepoPath) || return 1
+  case "${repo#*/}" in
+    ''|*[!a-z]*)
+      prettyBox FAILED "No usable codename in /etc/os-release. Use --inplace or --install-to-home for static binaries."
+      return 1 ;;
+  esac
+  $NO_LOGS_NO_SUPPORT && prettyBox WARNING "--no-logs has no effect on the apt package. Set FLAGS in /etc/default/tailscaled instead."
+  setupAptRepo "$repo" || return 1
+  aptGet update || { prettyBox FAILED "apt-get update failed."; return 1; }
+  candidate=$(LC_ALL=C apt-cache policy tailscale | awk '$1=="Candidate:" {print $2}')
+  case "$candidate" in
+    ''|'(none)') prettyBox FAILED "apt found no tailscale package for $repo."; return 1 ;;
+  esac
+  debPackageInstalled && current=$(dpkg-query -W -f='${Version}' tailscale)
+  if [ "$current" = "$candidate" ]; then
+    prettyBox COMPLETE "Tailscale is current ($current)."
+    return 0
+  fi
+  if [ -n "$current" ] && ! askYes "Update Tailscale $current to $candidate? The package restarts tailscaled."; then
+    prettyBox CURRENT "Update declined. Use --yes to approve an unattended update."
+    return 1
+  fi
+  aptGet install tailscale || { prettyBox FAILED "apt-get install tailscale failed."; return 1; }
+  "$CLI_COMMAND" version >/dev/null 2>&1 || return 1
+  prettyBox COMPLETE "Installed the tailscale package $candidate"
+}
+
+# --- Other amd64 distros -------------------------------------------------
 
 # Extracts the <pre> install commands for a given distro id (e.g. "debian-bookworm")
 # from the stable page, which lists each distro under <details id="ID">...<pre>...</pre>.
@@ -1283,25 +1412,41 @@ Install_From_Tailscale_Script() {
 usage() {
   cat << __USAGE__
 Usage: $0 [--install-to-home [DIR]] [--inplace] [--state-dir DIR]
+          [--hostname NAME] [--advertise-tags TAGS] [--auth-key-file FILE]
           [--no-accept-dns] [--no-logs] [--yes] [--no-restart]
           [--non-interactive] [-h|--help]
+       $0 --check
        $0 --check-health
 
-  --check-health           Only read Tailscale health, without installing.
+  --check                  Show what was detected (PLC/Edge/Debian), the install
+                           method, free space on /, where /home is mounted, the
+                           installed version and RunSSH. Changes nothing.
+  --check-health           Only read Tailscale health, without installing. Also
+                           warns if Tailscale SSH (RunSSH) is on.
                            Exit 0 for no warnings, 3 for warnings, 1 on error.
   -y, --yes                Approve updates and detached restart (or TS_YES=1).
                            Never starts an interactive login.
   --non-interactive        Never prompt. Updates require --yes.
-  --no-restart             Do not start, restart or log in.
-                           Automation options require a static install.
+  --no-restart             Do not start, restart or log in. Static installs
+                           only: the apt package always restarts tailscaled.
+
+  --hostname NAME          Tailscale machine name. Also applied if the node is
+                           already logged in.
+  --advertise-tags TAGS    Tags to request at login, e.g. tag:a,tag:b. Not
+                           applied to a node that is already logged in.
+  --auth-key-file FILE     Log in with the auth key in FILE, also unattended.
+                           Alternatively set TS_AUTHKEY. The key itself is not
+                           accepted as an argument, where ps would show it.
+
+                           Tailscale SSH is always switched off after login.
 
   --install-to-home [DIR]  Install the binaries in DIR
                            (default ${HOME_INSTALL_DIR}) and symlink them from
                            /usr/sbin/tailscale and /usr/bin/tailscaled. State
                            and logs go to the state dir (default
-                           ${HOME_STATE_DIR}). Default on WAGO controllers.
+                           ${HOME_STATE_DIR}). Default on WAGO PLCs.
                            Later updates detect the symlinks and keep using DIR.
-  --inplace                Install into /usr/sbin and /usr/bin even on WAGO.
+  --inplace                Install into /usr/sbin and /usr/bin even on a WAGO PLC.
                            Refused if it leaves less than ${ROOT_MIN_FREE_AFTER_MB}MB /
                            ${ROOT_MIN_FREE_AFTER_PCT}% free on the root filesystem.
   --state-dir DIR          State and log directory in home mode.
@@ -1326,6 +1471,84 @@ enforceDnsPolicy() {
   fi
 }
 
+# Prints the RunSSH preference: on, off or unknown.
+runSshState() {
+  case "$("$CLI_COMMAND" debug prefs 2>/dev/null)" in
+    *'"RunSSH": true'*) echo on ;;
+    *'"RunSSH": false'*) echo off ;;
+    *) echo unknown ;;
+  esac
+}
+
+# Tailscale SSH is never used. Ordinary SSH handles logins.
+enforceSshPolicy() {
+  if [ "$(runSshState)" = on ]; then
+    prettyBox WARNING "Tailscale SSH was on. Turning it off - log in with ordinary SSH from now on."
+  fi
+  if "$CLI_COMMAND" set --ssh=false >/dev/null 2>&1 && [ "$(runSshState)" != on ]; then
+    prettyBox COMPLETE "Tailscale SSH is off (--ssh=false)."
+  else
+    prettyBox FAILED "Could not run 'tailscale set --ssh=false'. Tailscale SSH may still be on."
+    return 1
+  fi
+}
+
+# Preferences for a node that has an identity (running or stopped).
+applyNodePrefs() {
+  enforceSshPolicy || return 1
+  enforceDnsPolicy || return 1
+  if [ -n "$LOGIN_HOSTNAME" ]; then
+    "$CLI_COMMAND" set --hostname="$LOGIN_HOSTNAME" ||
+      { prettyBox FAILED "Could not set the Tailscale hostname."; return 1; }
+    prettyBox COMPLETE "Tailscale hostname: $LOGIN_HOSTNAME"
+  fi
+}
+
+# Reads the auth key from --auth-key-file, else from TS_AUTHKEY (moved to
+# AUTH_KEY in main). Never prints it.
+loadAuthKey() {
+  if [ -n "$AUTH_KEY_FILE" ]; then
+    if [ ! -f "$AUTH_KEY_FILE" ] || [ ! -r "$AUTH_KEY_FILE" ]; then
+      prettyBox FAILED "Cannot read the file given with --auth-key-file."
+      return 1
+    fi
+    # Some BusyBox builds lack tr character classes such as [:space:].
+    AUTH_KEY=$(tr -d ' \t\r\n' < "$AUTH_KEY_FILE") || return 1
+  elif [ -z "$AUTH_KEY" ]; then
+    return 0
+  fi
+  case "$AUTH_KEY" in
+    *[!a-zA-Z0-9_?=\&-]*) ;;
+    tskey-?*) return 0 ;;
+  esac
+  prettyBox FAILED "The auth key is empty or malformed (expected tskey-...)."
+  return 1
+}
+
+# Logs in with the chosen options. The key goes through a private file, so
+# it is not visible in the process list.
+loginNode() {
+  local rc=0
+  set -- --ssh=false
+  $ACCEPT_DNS || set -- "$@" --accept-dns=false
+  [ -z "$LOGIN_HOSTNAME" ] || set -- "$@" --hostname="$LOGIN_HOSTNAME"
+  [ -z "$LOGIN_TAGS" ] || set -- "$@" --advertise-tags="$LOGIN_TAGS"
+  if [ -n "$AUTH_KEY" ]; then
+    trap 'rm -f "$AUTH_KEY_TMP"' EXIT
+    trap 'exit 1' HUP INT TERM
+    # mktemp creates the file with mode 0600.
+    AUTH_KEY_TMP=$(mktemp /tmp/tailscale-authkey.XXXXXX) || return 1
+    printf '%s\n' "$AUTH_KEY" > "$AUTH_KEY_TMP" || return 1
+    "$CLI_COMMAND" up --auth-key="file:$AUTH_KEY_TMP" --timeout=60s "$@" || rc=$?
+    rm -f "$AUTH_KEY_TMP"
+    trap - EXIT HUP INT TERM
+  else
+    "$CLI_COMMAND" up "$@" || rc=$?
+  fi
+  [ "$rc" -eq 0 ] || prettyBox FAILED "tailscale up failed (exit $rc)."
+  return "$rc"
+}
+
 checkResolver() {
   if [ ! -s /etc/resolv.conf ]; then
     prettyBox CURRENT "WARNING: /etc/resolv.conf is missing or empty - DNS may not work."
@@ -1346,6 +1569,22 @@ validDirectory() {
   esac
 }
 
+validHostname() {
+  [ "${#1}" -le 63 ] || return 1
+  case "$1" in ''|-*|*-|*[!a-zA-Z0-9-]*) return 1 ;; esac
+}
+
+# Comma-separated tag:name list.
+validTags() {
+  local rest="$1," tag
+  while [ -n "$rest" ]; do
+    tag=${rest%%,*}
+    rest=${rest#*,}
+    case "$tag" in tag:[a-zA-Z]*) ;; *) return 1 ;; esac
+    case "${tag#tag:}" in *[!a-zA-Z0-9-]*) return 1 ;; esac
+  done
+}
+
 parseOptions() {
   [ "${TS_YES:-0}" = 1 ] && ASSUME_YES=true
   while [ "$#" -gt 0 ]; do
@@ -1364,6 +1603,19 @@ parseOptions() {
         validDirectory "${2:-}" || return 2
         HOME_STATE_DIR=${2%/}
         shift ;;
+      --hostname)
+        validHostname "${2:-}" || { prettyBox FAILED "--hostname needs a name with letters, digits and hyphens."; return 2; }
+        LOGIN_HOSTNAME=$2
+        shift ;;
+      --advertise-tags)
+        validTags "${2:-}" || { prettyBox FAILED "--advertise-tags needs a list like tag:a,tag:b."; return 2; }
+        LOGIN_TAGS=$2
+        shift ;;
+      --auth-key-file)
+        [ -n "${2:-}" ] || { prettyBox FAILED "--auth-key-file needs a file name."; return 2; }
+        AUTH_KEY_FILE=$2
+        shift ;;
+      --check|--check-health) prettyBox FAILED "Use $1 by itself."; return 2 ;;
       --no-accept-dns) ACCEPT_DNS=false ;;
       --no-logs|--no-logs-no-support) NO_LOGS_NO_SUPPORT=true ;;
       --with-logs) NO_LOGS_NO_SUPPORT=false ;;
@@ -1371,7 +1623,7 @@ parseOptions() {
       --no-restart) NO_RESTART=true ;;
       --non-interactive) NON_INTERACTIVE=true ;;
       -h|--help) usage; exit 0 ;;
-      *) prettyBox FAILED "Unknown option: $1"; return 2 ;;
+      *) prettyBox FAILED "Unknown option: ${1%%=*}"; return 2 ;;
     esac
     shift
   done
@@ -1399,7 +1651,7 @@ daemonState() {
 # A successful status command can still report health problems. Only log
 # health items, never the peer table, login URLs or unrelated status output.
 checkTailscaleHealth() {
-  local output issues issue
+  local output issues issue rc=0
   if ! output=$("$CLI_COMMAND" status --peers=false 2>&1); then
     prettyBox WARNING "Cannot read Tailscale health. Check 'tailscale status' and login."
     return 1
@@ -1413,9 +1665,11 @@ checkTailscaleHealth() {
   ') || return 1
   if [ -z "$issues" ]; then
     prettyBox COMPLETE "Tailscale reported no health warnings."
-    return 0
+  else
+    rc=3
   fi
   while IFS= read -r issue; do
+    [ -n "$issue" ] || continue
     if printf '%s\n' "$issue" | grep -qi connmark; then
       prettyBox WARNING "Tailscale could not configure CONNMARK rules. Check kernel support (CONFIG_NETFILTER_XT_CONNMARK and CONFIG_NF_CONNTRACK_MARK)."
     else
@@ -1424,7 +1678,14 @@ checkTailscaleHealth() {
   done <<EOF
 $issues
 EOF
-  return 3
+  case "$(runSshState)" in
+    off) ;;
+    on) prettyBox WARNING "Tailscale SSH is on (RunSSH). Turn it off with 'tailscale set --ssh=false'."
+        rc=3 ;;
+    *) prettyBox WARNING "Could not read RunSSH. Check that Tailscale SSH is off."
+       rc=3 ;;
+  esac
+  return "$rc"
 }
 
 # Waits up to 30 s for tailscaled to answer on its local socket.
@@ -1449,38 +1710,56 @@ checkDaemon() {
     running)
       prettyBox COMPLETE "Tailscale is logged in: $("$CLI_COMMAND" ip -4 2>/dev/null | head -n1)"
       ;;
-    loggedout|stopped)
-      prettyBox CURRENT "Tailscale is $state. Login or connection is still required."
-      if ! $NON_INTERACTIVE && askYes "Run tailscale up now?"; then
-        if $ACCEPT_DNS; then
-          "$CLI_COMMAND" up || return 1
-        else
-          "$CLI_COMMAND" up --accept-dns=false || return 1
-        fi
+    loggedout)
+      prettyBox CURRENT "Tailscale is logged out."
+      if [ -n "$AUTH_KEY" ] || { ! $NON_INTERACTIVE && askYes "Run tailscale up now?"; }; then
+        loginNode || return 1
+        prettyBox COMPLETE "Logged in: $("$CLI_COMMAND" ip -4 2>/dev/null | head -n1)"
       else
-        prettyBox CURRENT "Run tailscale up separately. For system DNS add --accept-dns=false."
+        prettyBox CURRENT "Login is still required. Use --auth-key-file, or run: tailscale up --ssh=false (for system DNS add --accept-dns=false)."
+        return 0
+      fi ;;
+    stopped)
+      prettyBox CURRENT "Tailscale is logged in, but stopped."
+      # Set preferences first. A bare "up" then keeps all other settings.
+      applyNodePrefs || return 1
+      if ! $NON_INTERACTIVE && askYes "Run tailscale up now?"; then
+        "$CLI_COMMAND" up || return 1
+      else
+        prettyBox CURRENT "Run tailscale up to connect."
         return 0
       fi ;;
     *) return 1 ;;
   esac
-  enforceDnsPolicy || return 1
+  if [ "$state" != loggedout ] && [ -n "$LOGIN_TAGS$AUTH_KEY" ]; then
+    prettyBox WARNING "The node was already logged in. Auth key and tags were not used; change tags in the admin console."
+  fi
+  applyNodePrefs || return 1
   checkTailscaleHealth || [ "$?" -eq 3 ]
 }
 
 runInstall() {
-  if [ "$OS_type" = amd64 ] && ! $IS_WAGO && ! $INSTALL_MODE_FORCED &&
-     ! existingHomeInstallDir "$TS_CLI" "$TS_DAEMON" >/dev/null; then
-    # Never approve shell commands scraped from HTML automatically.
-    if $NON_INTERACTIVE || $NO_RESTART; then
-      prettyBox FAILED "For unattended amd64 installs choose --inplace or --install-to-home explicitly (static binaries)."
-      return 1
-    fi
-    Install_From_Tailscale_Script || return 1
-    SERVICE_CHANGED=true
-  else
-    installStaticBinaries "$OS_type" || return 1
-    CLI_COMMAND="$TS_CLI"
-  fi
+  local method
+  method=$(installMethod)
+  case "$method" in
+    apt)
+      if $NO_RESTART; then
+        prettyBox FAILED "The apt package always restarts tailscaled. With --no-restart, choose --inplace or --install-to-home (static binaries)."
+        return 1
+      fi
+      installFromAptRepo || return 1 ;;
+    distro)
+      # Never approve shell commands scraped from HTML automatically.
+      if $NON_INTERACTIVE || $NO_RESTART; then
+        prettyBox FAILED "For unattended installs on this distro choose --inplace or --install-to-home explicitly (static binaries)."
+        return 1
+      fi
+      Install_From_Tailscale_Script || return 1
+      SERVICE_CHANGED=true ;;
+    *)
+      installStaticBinaries "$OS_type" || return 1
+      CLI_COMMAND="$TS_CLI" ;;
+  esac
 
   if $NO_RESTART; then
     prettyBox CURRENT "Service and login deferred (--no-restart)."
@@ -1488,7 +1767,9 @@ runInstall() {
     if [ -n "$(tailscaledPid)" ]; then checkTailscaleHealth || :; fi
     return 0
   fi
-  if $SERVICE_CHANGED || [ -z "$(tailscaledPid)" ] || ! $NON_INTERACTIVE; then
+  if [ "$method" = apt ] && [ -n "$(tailscaledPid)" ]; then
+    : # The package has already started or restarted the service.
+  elif $SERVICE_CHANGED || [ -z "$(tailscaledPid)" ] || ! $NON_INTERACTIVE; then
     promptRestartTailscaled || return 1
   fi
   if ! $RESTARTED && [ -z "$(tailscaledPid)" ]; then
@@ -1498,8 +1779,80 @@ runInstall() {
   checkDaemon
 }
 
+# Prints an overview for --check. Read-only: no log, no root required.
+checkSystem() {
+  local kind method current home_dir version fs
+  if $IS_WAGO; then kind="WAGO PLC"
+  elif isWagoEdge; then kind="WAGO Edge Computer (handled as ordinary Debian)"
+  else
+    case "$(aptRepoPath)" in
+      debian/*) kind=Debian ;;
+      ubuntu/*) kind=Ubuntu ;;
+      *) kind="Other Linux" ;;
+    esac
+  fi
+
+  home_dir=$(existingHomeInstallDir "$TS_CLI" "$TS_DAEMON") || home_dir=""
+  if [ -n "$home_dir" ]; then current="static binaries in $home_dir"
+  elif debPackageInstalled; then current="apt package"
+  elif [ -x "$TS_DAEMON" ] && [ -x "$TS_CLI" ]; then current="static binaries in /usr"
+  elif command -v "$CLI_COMMAND" >/dev/null 2>&1; then current="other ($(command -v "$CLI_COMMAND"))"
+  else current="not installed"
+  fi
+
+  method=$(installMethod)
+  case "$method" in
+    apt) method="apt repository ($(aptRepoPath))" ;;
+    distro) method="distro commands from $URL (asks first)" ;;
+    *) if [ -n "$home_dir" ] || [ "$INSTALL_MODE" = home ]; then
+         method="static binaries in ${home_dir:-$HOME_INSTALL_DIR}"
+       else
+         method="static binaries in /usr"
+       fi ;;
+  esac
+
+  version=$(getInstalledVersion)
+  printf 'Detected:        %s\n' "$kind"
+  printf 'System:          %s, %s (%s)\n' "$OS_NAME" "$OS_type" "$(uname -m)"
+  printf 'Installed as:    %s\n' "$current"
+  printf 'Install method:  %s\n' "$method"
+  printf 'Free on /:       %s\n' "$(df -kP / | awk 'NR==2 {printf "%d MB of %d MB (%s used)", $4/1024, $2/1024, $5}')"
+  if [ ! -d /home ]; then
+    printf '/home:           missing\n'
+  elif [ "$(mountPointOf /home)" = / ]; then
+    printf '/home:           on the root filesystem (no separate mount)\n'
+  else
+    fs=$(df -kP /home | awk 'NR==2 {printf "%s mounted on %s, %d MB free", $1, $NF, $4/1024}')
+    if isRamFs /home; then fs="$fs - RAM DISK, not persistent"; fi
+    printf '/home:           %s\n' "$fs"
+  fi
+  printf 'Version:         %s\n' "${version:-not installed}"
+  if [ -n "$version" ]; then
+    case "$(runSshState)" in
+      on) printf 'RunSSH:          ON - turn it off with: tailscale set --ssh=false\n' ;;
+      off) printf 'RunSSH:          off\n' ;;
+      *) printf 'RunSSH:          unknown (tailscaled not answering, or root required)\n' ;;
+    esac
+  else
+    printf 'RunSSH:          not installed\n'
+  fi
+}
+
 main() {
   RESTARTED=false
+  # Take the key out of the environment so no child process inherits it.
+  AUTH_KEY=${TS_AUTHKEY:-}
+  unset TS_AUTHKEY
+  if [ "$#" -eq 1 ] && [ "$1" = --check ]; then
+    [ ! -x "$TS_CLI" ] || CLI_COMMAND="$TS_CLI"
+    detectplatform
+    detectarchitecture
+    loadOsRelease
+    detectWago
+    applyWagoDefaults 2>/dev/null
+    checkSystem
+    return 0
+  fi
   if [ "$#" -eq 1 ] && [ "$1" = --check-health ]; then
     [ ! -x "$TS_CLI" ] || CLI_COMMAND="$TS_CLI"
     checkTailscaleHealth
@@ -1507,14 +1860,15 @@ main() {
   fi
   parseOptions "$@" || { usage >&2; return 2; }
   requireRoot
+  loadAuthKey || return 1
   openLog || return 1
   prettyBox CURRENT "Installer log: $LOGFILE"
-  detectWago
-  applyWagoDefaults
-  checkSystemClock || return 1
   detectplatform
   detectarchitecture
   loadOsRelease
+  detectWago
+  applyWagoDefaults
+  checkSystemClock || return 1
   showInstallSummary
   if ! runInstall; then
     prettyBox FAILED "Installation or service check failed."

@@ -23,12 +23,32 @@ sed -e "s|/etc/rc.d|$root/etc/rc.d|g" -e "s|/etc/init.d|$root/etc/init.d|g" \
     -e "s|/etc/systemd/system|$root/etc/systemd/system|g" \
     -e "s|/usr/bin/|$root/usr/bin/|g" -e "s|/usr/sbin/|$root/usr/sbin/|g" \
     -e "s|/home/|$root/home/|g" -e "s|/var/lib/tailscale|$root/old|g" \
-    -e "s|/tmp/tailscale-restart|$root/tailscale-restart|g" \
+    -e "s|/tmp/tailscale-|$root/tailscale-|g" \
+    -e "s|/etc/config-tools|$root/etc/config-tools|g" -e "s|/etc/os-release|$root/etc/os-release|g" \
+    -e "s|/sys/class/dmi|$root/sys/class/dmi|g" \
+    -e "s|/etc/apt/|$root/etc/apt/|g" -e "s|/usr/share/keyrings|$root/usr/share/keyrings|g" \
     -e '/^main "\$@"/d' InstallTailscale.sh > "$root/install.sh"
+# BusyBox ash does not allow hyphens in function names.
+cat > "$root/bin/dpkg-query" <<'CMD'
+#!/bin/sh
+[ -f "$root/deb" ] || exit 1
+case "$2" in *Status*) echo 'install ok installed' ;; *) cat "$root/deb" ;; esac
+CMD
+printf '#!/bin/sh\necho "  Candidate: 1.2.3"\n' > "$root/bin/apt-cache"
+cat > "$root/bin/apt-get" <<'CMD'
+#!/bin/sh
+echo "$*" >> "$root/apt.calls"
+case "$*" in
+  *' install tailscale')
+    echo 1.2.3 > "$root/deb"
+    cp "$root/tailscale_1.2.3_arm/tailscale" "$root/bin/tailscale"
+    touch "$root/running" ;;
+esac
+CMD
+chmod 755 "$root/bin/dpkg-query" "$root/bin/apt-cache" "$root/bin/apt-get"
 cat >> "$root/install.sh" <<'SH'
 requireRoot() { :; }
-detectWago() { IS_WAGO=true; }
-detectarchitecture() { OS_type=arm; }
+uname() { if [ "${1:-}" = -m ]; then echo "$arch"; else echo Linux; fi; }
 uses_systemd() { [ "$mode" = systemd ]; }
 tailscaledPid() { if [ -f "$root/running" ]; then echo 42; fi; }
 sleep() { :; }
@@ -71,6 +91,11 @@ curl() {
             mismatch) sha256sum </dev/null > "$2" ;;
             *) sha256sum < "$root/archive" > "$2" ;;
           esac ;;
+        */debian/bookworm.noarmor.gpg) echo key > "$2" ;;
+        */debian/bookworm.tailscale-keyring.list)
+          [ "$fault" != badlist ] || { echo 'deb http://evil.example/ x main' > "$2"; return 0; }
+          printf '# Tailscale\ndeb [signed-by=%s] https://pkgs.tailscale.com/stable/debian bookworm main\n' \
+            "$root/usr/share/keyrings/tailscale-archive-keyring.gpg" > "$2" ;;
         *) return 1 ;;
       esac ;;
     *) return 1 ;;
@@ -83,11 +108,14 @@ fi
 main "$@"
 SH
 cd "$root"
-export mode=init fault=none TS_YES=0
+export mode=init fault=none TS_YES=0 arch=armv7l
+mkdir etc/config-tools
+echo false > runssh
 mkdir tailscale_1.2.3_arm
 cat > tailscale_1.2.3_arm/tailscale <<'CLI'
 #!/bin/sh
 echo "$*" >> "$root/calls"
+[ -z "${TS_AUTHKEY:-}" ] || exit 9
 case "$1" in
   status)
     if [ "${2:-}" = --json ]; then cat "$root/status.json"
@@ -97,12 +125,23 @@ case "$1" in
       echo '#     - enabling connmark rules: iptables failed'
       echo 'iptables: unknown option --nfmask'
       echo '#     - DNS configuration failed'
-    elif [ "$fault" = loggedout ]; then echo 'Logged out.'; exit 1
+    elif [ "$fault" = loggedout ] && [ ! -e "$root/loggedin" ]; then echo 'Logged out.'; exit 1
     elif [ "$fault" = unresponsive ]; then exit 1
     else echo 'Connected'; fi ;;
   version|--version) echo 1.2.3 ;;
   ip) echo 100.64.0.1 ;;
-  set) [ "$2" = --accept-dns=false ] ;;
+  set)
+    case "$2" in
+      --ssh=false) [ "$fault" != sshfail ] && echo false > "$root/runssh" ;;
+      --accept-dns=false|--hostname=*) ;;
+      *) exit 1 ;;
+    esac ;;
+  debug) printf '{\n\t"RunSSH": %s,\n}\n' "$(cat "$root/runssh")" ;;
+  up)
+    file=${2#--auth-key=file:}
+    [ "$(ls -l "$file" | cut -c 1-10)" = -rw------- ] || exit 1
+    cat "$file" > "$root/key.seen"
+    [ "$fault" != upfail ] && touch "$root/loggedin" ;;
   cert)
     [ "$4" = --min-validity=168h ] || exit 1
     cp "$root/issue.crt" "${2#--cert-file=}" || exit 1
@@ -212,6 +251,111 @@ ash install.sh --check-health >out 2>&1 || rc=$?
 grep -q 'Cannot read Tailscale health' out
 reject --yes
 echo "PASS systemd, restart failure, DNS, login and daemon timeout"
+# Tailscale SSH: reported by the health check, switched off by an install.
+fault=none
+echo true > runssh
+rc=0
+ash install.sh --check-health >out 2>&1 || rc=$?
+[ "$rc" -eq 3 ]
+grep -q 'WARNING.*RunSSH' out
+[ "$(cat runssh)" = true ]
+run --yes
+[ "$(cat runssh)" = false ]
+fault=sshfail
+reject --yes
+echo "PASS Tailscale SSH warning and enforcement"
+
+# Login options. The key must never appear in arguments, output or logs.
+fault=loggedout
+reject --yes --hostname bad_name
+reject --yes --advertise-tags a,tag:b
+reject --yes --auth-key-file missing
+reject --yes --auth-key=tskey-auth-secret
+if grep -q secret out; then exit 1; fi
+printf 'tskey-auth-secret1\r\n' > keyfile
+: > calls
+run --yes --hostname plc-1 --advertise-tags tag:a,tag:b --auth-key-file keyfile
+[ "$(cat key.seen)" = tskey-auth-secret1 ]
+grep -q '^up --auth-key=file:.* --ssh=false --hostname=plc-1 --advertise-tags=tag:a,tag:b$' calls
+rm loggedin
+TS_AUTHKEY=tskey-auth-secret2 run --yes
+[ "$(cat key.seen)" = tskey-auth-secret2 ]
+if grep -q secret calls out install-tailscale.log; then exit 1; fi
+if ls tailscale-authkey.* 2>/dev/null; then exit 1; fi
+: > calls
+run --yes --hostname plc-2 --advertise-tags tag:a
+grep -q '^set --hostname=plc-2' calls
+if grep -q '^up' calls; then exit 1; fi
+grep -q 'WARNING.*already logged in' out
+rm loggedin
+echo "PASS hostname, tags and auth key without exposure"
+
+# Detection and the read-only overview.
+snapshot() { find . -type f ! -name out ! -name calls ! -name before ! -name after -exec ls -l {} + ; }
+fault=none
+cat > etc/os-release <<'OS'
+PRETTY_NAME="WAGO firmware"
+ID=wago
+OS
+snapshot > before
+run --check
+snapshot > after
+cmp before after
+grep -q 'Detected: *WAGO PLC' out
+grep -q 'RunSSH: *off' out
+grep -q "Installed as: *static binaries in $root/home" out
+rm etc/config-tools -r
+run --check
+grep -q 'Detected: *Other Linux' out
+mkdir etc/config-tools
+cat > etc/os-release <<'OS'
+PRETTY_NAME="Debian GNU/Linux 12 (bookworm) WAGO"
+ID=debian
+VERSION_ID="12"
+VERSION_CODENAME=bookworm
+OS
+arch=x86_64
+run --check
+grep -q 'Detected: *WAGO Edge' out
+grep -q 'Install method: *static binaries in .*/home' out
+mkdir hidden
+mv usr/sbin/tailscale usr/bin/tailscaled hidden/
+run --check
+grep -q 'Install method: *apt repository (debian/bookworm)' out
+grep -q 'Version: *not installed' out
+reject --check --yes
+echo "PASS PLC, Edge and existing install detection"
+
+# apt repository on Debian, without prompts.
+rm -f running
+TS_YES=0
+reject --yes --no-restart
+fault=badlist
+reject --yes
+[ ! -e etc/apt/sources.list.d/tailscale.list ]
+[ ! -e usr/share/keyrings/tailscale-archive-keyring.gpg ]
+[ ! -e apt.calls ]
+fault=none
+: > systemctl.calls
+run --non-interactive
+[ "$(cat usr/share/keyrings/tailscale-archive-keyring.gpg)" = key ]
+[ "$(ls -l etc/apt/sources.list.d/tailscale.list | cut -c 1-10)" = -rw-r--r-- ]
+[ "$(ls -A etc/apt/sources.list.d)" = tailscale.list ]
+grep -q ' install tailscale$' apt.calls
+[ ! -s systemctl.calls ]
+[ ! -e usr/bin/tailscaled ]
+: > apt.calls
+run --yes
+if grep -q install apt.calls; then exit 1; fi
+echo 1.2.2 > deb
+reject --non-interactive
+if grep -q install apt.calls; then exit 1; fi
+run --yes
+grep -q ' install tailscale$' apt.calls
+rm deb bin/tailscale
+mv hidden/* usr/sbin/
+mv usr/sbin/tailscaled usr/bin/
+echo "PASS apt repository, validation and unattended update"
 cat > status.json <<'JSON'
 {
   "BackendState": "Running",
